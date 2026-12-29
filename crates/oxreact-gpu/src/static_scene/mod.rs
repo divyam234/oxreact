@@ -35,7 +35,7 @@ use oxreact_types::{
 use wgpu::util::DeviceExt;
 
 use self::{
-    effects::{Effects, Params},
+    effects::{Effects, Params, TargetPool},
     instances::{Batch, Masks, PipelineKind, Prepared, RasterTransform},
     paths::Paths,
     resources::Resources,
@@ -70,6 +70,7 @@ pub struct StaticRenderer {
     in_flight: Option<wgpu::SubmissionIndex>,
     cached_paths: paths::PathCache,
     scene_targets: [Option<([u32; 2], Target)>; 2],
+    target_pools: [TargetPool; 2],
     scene_slot: usize,
 }
 
@@ -204,6 +205,7 @@ impl StaticRenderer {
             in_flight: None,
             cached_paths: paths::PathCache::default(),
             scene_targets: [None, None],
+            target_pools: [TargetPool::default(), TargetPool::default()],
             scene_slot: 0,
         }
     }
@@ -217,6 +219,9 @@ impl StaticRenderer {
         self.tile_stats = TileStats::default();
         self.drag_cache = None;
         self.scene_targets = [None, None];
+        for pool in &mut self.target_pools {
+            pool.clear();
+        }
         self.scene_slot = 0;
         if level == Trim::All {
             self.release_vello();
@@ -438,38 +443,37 @@ impl StaticRenderer {
         let data = self.prepare(frame)?;
         let overlay = self.prepare_drag_overlay(frame)?;
         let size = [width, height];
-        let target = if let Some((cached_size, target)) = &self.scene_targets[self.scene_slot]
+        let slot = self.scene_slot;
+        let target = if let Some((cached_size, target)) = &self.scene_targets[slot]
             && *cached_size == size
         {
             target.clone()
         } else {
             let target = Target::scene(&self.device, size, self.supports_view_formats);
-            self.scene_targets[self.scene_slot] = Some((size, target.clone()));
+            self.scene_targets[slot] = Some((size, target.clone()));
             target
         };
+        let mut pool = std::mem::take(&mut self.target_pools[slot]);
+        pool.reset();
         self.scene_slot ^= 1;
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let clear_in_first_pass = !data.instances.is_empty()
-            && data
-                .batches
-                .first()
-                .is_some_and(|batch| batch.effect == EffectId(0));
-        if !clear_in_first_pass {
+        if data.instances.is_empty() || data.batches.is_empty() {
             drop(target.pass(&mut encoder, wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
-        }
-        if !data.instances.is_empty() {
+        } else {
             let raster = self
                 .raster
                 .bind(&self.device, &data, &[[0, 0, width, height]], scale)?;
             let mut passes = Passes {
                 device: &self.device,
                 encoder: &mut encoder,
+                pool: &mut pool,
                 raster,
                 effects: &self.effects,
                 nodes: &frame.frame.property_trees.effects,
                 masks: &data.masks,
                 size,
                 scale,
+                main_passes: 0,
             };
             let t_group = trace.then(Instant::now);
             if trace {
@@ -480,16 +484,12 @@ impl StaticRenderer {
                     data.batches.len()
                 );
             }
-            if clear_in_first_pass {
-                passes.group_with_load(
-                    EffectId(0),
-                    &target,
-                    &data.batches,
-                    wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                );
-            } else {
-                passes.group(EffectId(0), &target, &data.batches);
-            }
+            passes.group_with_load(
+                EffectId(0),
+                &target,
+                &data.batches,
+                wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+            );
             if let Some(t) = t_group {
                 eprintln!(
                     "oxreact-gpu-trace passes.group end frame={} elapsed_ms={:.2}",
@@ -497,10 +497,31 @@ impl StaticRenderer {
                     t.elapsed().as_secs_f64() * 1000.0
                 );
             }
+            if trace {
+                let mut counts = [(0usize, 0usize); 17];
+                for batch in &data.batches {
+                    let idx = pipeline_index(batch.pipeline);
+                    counts[idx].0 += 1;
+                    counts[idx].1 += batch.indices.len();
+                }
+                let summary: Vec<String> = counts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (b, _))| *b > 0)
+                    .map(|(i, (b, inst))| format!("{}:{b}/{inst}", PIPELINE_NAMES[i]))
+                    .collect();
+                eprintln!(
+                    "oxreact-gpu-trace frame_stats frame={} main_passes={} pipelines={{{}}}",
+                    frame.id.0,
+                    passes.main_passes,
+                    summary.join(", ")
+                );
+            }
         }
         if let Some((drag_target, origin, area)) = overlay {
             self.composite_drag_overlay(&mut encoder, &target, &drag_target, origin, area);
         }
+        self.target_pools[slot] = pool;
         self.draw_debug_overlays(&mut encoder, &target, frame)?;
         let t_submit = trace.then(Instant::now);
         if trace {
@@ -594,18 +615,21 @@ impl StaticRenderer {
             drop(overlay.pass(encoder, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
             let data = self.prepare(list)?;
             if !data.instances.is_empty() {
+                let mut pool = TargetPool::default();
                 let raster =
                     self.raster
                         .bind(&self.device, &data, &[[0, 0, size[0], size[1]]], scale)?;
                 let mut passes = Passes {
                     device: &self.device,
                     encoder,
+                    pool: &mut pool,
                     raster,
                     effects: &self.effects,
                     nodes: &list.frame.property_trees.effects,
                     masks: &data.masks,
                     size,
                     scale,
+                    main_passes: 0,
                 };
                 passes.group(EffectId(0), &overlay, &data.batches);
             }
@@ -693,6 +717,7 @@ impl StaticRenderer {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         drop(target.pass(&mut encoder, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
         if !data.instances.is_empty() {
+            let mut pool = TargetPool::default();
             let raster = self.raster.bind(
                 &self.device,
                 &data,
@@ -702,12 +727,14 @@ impl StaticRenderer {
             let mut passes = Passes {
                 device: &self.device,
                 encoder: &mut encoder,
+                pool: &mut pool,
                 raster,
                 effects: &self.effects,
                 nodes: &drag_frame.frame.property_trees.effects,
                 masks: &data.masks,
                 size,
                 scale: scale as f32,
+                main_passes: 0,
             };
             passes.group(EffectId(0), &target, &data.batches);
         }
@@ -1002,6 +1029,7 @@ impl StaticRenderer {
             &self.placeholder,
             &frame.frame,
             scale,
+            frame.viewport.device,
             &matrices,
             &mut self.cached_paths,
         )?;
@@ -1138,14 +1166,15 @@ impl Target {
         target
     }
 
-    fn copy_region(
+    fn copy_region_pooled(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
+        pool: &mut TargetPool,
         region: PixelRect,
     ) -> Self {
         let size = [region[2], region[3]];
-        let target = Self::new(device, size);
+        let target = pool.acquire(device, size);
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -1186,6 +1215,14 @@ struct Raster {
     text_fast: wgpu::RenderPipeline,
     shadow_fast: wgpu::RenderPipeline,
     border_fast: wgpu::RenderPipeline,
+    gradient_fast: wgpu::RenderPipeline,
+    path_fast: wgpu::RenderPipeline,
+    solid_rclip_fast: wgpu::RenderPipeline,
+    image_rclip_fast: wgpu::RenderPipeline,
+    text_rclip_fast: wgpu::RenderPipeline,
+    shadow_rclip_fast: wgpu::RenderPipeline,
+    border_rclip_fast: wgpu::RenderPipeline,
+    gradient_rclip_fast: wgpu::RenderPipeline,
     solid: wgpu::RenderPipeline,
     image: wgpu::RenderPipeline,
     text: wgpu::RenderPipeline,
@@ -1270,7 +1307,7 @@ impl Raster {
                     wgpu::BufferBindingType::Uniform,
                 ),
                 buffer(1, wgpu::ShaderStages::VERTEX_FRAGMENT, storage),
-                buffer(2, wgpu::ShaderStages::FRAGMENT, storage),
+                buffer(2, wgpu::ShaderStages::VERTEX_FRAGMENT, storage),
                 buffer(3, wgpu::ShaderStages::VERTEX_FRAGMENT, storage),
                 texture_entry(4),
                 wgpu::BindGroupLayoutEntry {
@@ -1330,6 +1367,67 @@ impl Raster {
             include_str!("../../shaders/static_border_fast.wgsl"),
             "draw_border_fast",
         );
+        let gradient_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static gradient fast pipeline",
+            include_str!("../../shaders/static_gradient_fast.wgsl"),
+            "draw_gradient_fast",
+        );
+        let path_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static path fast pipeline",
+            include_str!("../../shaders/static_path_fast.wgsl"),
+            "draw_path_fast",
+        );
+        let solid_rclip_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static solid rclip fast pipeline",
+            include_str!("../../shaders/static_solid_rclip_fast.wgsl"),
+            "draw_solid_rclip_fast",
+        );
+        let image_rclip_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static image rclip fast pipeline",
+            include_str!("../../shaders/static_image_rclip_fast.wgsl"),
+            "draw_image_rclip_fast",
+        );
+        let text_rclip_fast_wgsl = format!(
+            "{}\n{}",
+            crate::TEXT_COVERAGE_WGSL,
+            include_str!("../../shaders/static_text_rclip_fast.wgsl")
+        );
+        let text_rclip_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static text rclip fast pipeline",
+            &text_rclip_fast_wgsl,
+            "draw_text_rclip_fast",
+        );
+        let shadow_rclip_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static shadow rclip fast pipeline",
+            include_str!("../../shaders/static_shadow_rclip_fast.wgsl"),
+            "draw_shadow_rclip_fast",
+        );
+        let border_rclip_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static border rclip fast pipeline",
+            include_str!("../../shaders/static_border_rclip_fast.wgsl"),
+            "draw_border_rclip_fast",
+        );
+        let gradient_rclip_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static gradient rclip fast pipeline",
+            include_str!("../../shaders/static_gradient_rclip_fast.wgsl"),
+            "draw_gradient_rclip_fast",
+        );
         let solid = Self::make_pipeline(
             device,
             &pipeline_layout,
@@ -1382,6 +1480,14 @@ impl Raster {
             text_fast,
             shadow_fast,
             border_fast,
+            gradient_fast,
+            path_fast,
+            solid_rclip_fast,
+            image_rclip_fast,
+            text_rclip_fast,
+            shadow_rclip_fast,
+            border_rclip_fast,
+            gradient_rclip_fast,
             solid,
             image,
             text,
@@ -1493,6 +1599,14 @@ impl Raster {
             text_fast: &self.text_fast,
             shadow_fast: &self.shadow_fast,
             border_fast: &self.border_fast,
+            gradient_fast: &self.gradient_fast,
+            path_fast: &self.path_fast,
+            solid_rclip_fast: &self.solid_rclip_fast,
+            image_rclip_fast: &self.image_rclip_fast,
+            text_rclip_fast: &self.text_rclip_fast,
+            shadow_rclip_fast: &self.shadow_rclip_fast,
+            border_rclip_fast: &self.border_rclip_fast,
+            gradient_rclip_fast: &self.gradient_rclip_fast,
             solid: &self.solid,
             image: &self.image,
             text: &self.text,
@@ -1517,6 +1631,14 @@ struct BoundRaster<'a> {
     text_fast: &'a wgpu::RenderPipeline,
     shadow_fast: &'a wgpu::RenderPipeline,
     border_fast: &'a wgpu::RenderPipeline,
+    gradient_fast: &'a wgpu::RenderPipeline,
+    path_fast: &'a wgpu::RenderPipeline,
+    solid_rclip_fast: &'a wgpu::RenderPipeline,
+    image_rclip_fast: &'a wgpu::RenderPipeline,
+    text_rclip_fast: &'a wgpu::RenderPipeline,
+    shadow_rclip_fast: &'a wgpu::RenderPipeline,
+    border_rclip_fast: &'a wgpu::RenderPipeline,
+    gradient_rclip_fast: &'a wgpu::RenderPipeline,
     solid: &'a wgpu::RenderPipeline,
     image: &'a wgpu::RenderPipeline,
     text: &'a wgpu::RenderPipeline,
@@ -1541,6 +1663,14 @@ impl BoundRaster<'_> {
             PipelineKind::TextFast => self.text_fast,
             PipelineKind::ShadowFast => self.shadow_fast,
             PipelineKind::BorderFast => self.border_fast,
+            PipelineKind::GradientFast => self.gradient_fast,
+            PipelineKind::PathFast => self.path_fast,
+            PipelineKind::SolidRClipFast => self.solid_rclip_fast,
+            PipelineKind::ImageRClipFast => self.image_rclip_fast,
+            PipelineKind::TextRClipFast => self.text_rclip_fast,
+            PipelineKind::ShadowRClipFast => self.shadow_rclip_fast,
+            PipelineKind::BorderRClipFast => self.border_rclip_fast,
+            PipelineKind::GradientRClipFast => self.gradient_rclip_fast,
             PipelineKind::Solid => self.solid,
             PipelineKind::Image => self.image,
             PipelineKind::Text => self.text,
@@ -1647,15 +1777,69 @@ impl BoundRaster<'_> {
     }
 }
 
+const PIPELINE_NAMES: [&str; 17] = [
+    "SolidFast",
+    "ImageFast",
+    "TextFast",
+    "ShadowFast",
+    "BorderFast",
+    "GradientFast",
+    "PathFast",
+    "SolidRClipFast",
+    "ImageRClipFast",
+    "TextRClipFast",
+    "ShadowRClipFast",
+    "BorderRClipFast",
+    "GradientRClipFast",
+    "Solid",
+    "Image",
+    "Text",
+    "Complex",
+];
+
+fn pipeline_index(kind: PipelineKind) -> usize {
+    match kind {
+        PipelineKind::SolidFast => 0,
+        PipelineKind::ImageFast => 1,
+        PipelineKind::TextFast => 2,
+        PipelineKind::ShadowFast => 3,
+        PipelineKind::BorderFast => 4,
+        PipelineKind::GradientFast => 5,
+        PipelineKind::PathFast => 6,
+        PipelineKind::SolidRClipFast => 7,
+        PipelineKind::ImageRClipFast => 8,
+        PipelineKind::TextRClipFast => 9,
+        PipelineKind::ShadowRClipFast => 10,
+        PipelineKind::BorderRClipFast => 11,
+        PipelineKind::GradientRClipFast => 12,
+        PipelineKind::Solid => 13,
+        PipelineKind::Image => 14,
+        PipelineKind::Text => 15,
+        PipelineKind::Complex => 16,
+    }
+}
+
+enum PassStep<'b> {
+    Draw(&'b [Batch]),
+    Composite {
+        bind: wgpu::BindGroup,
+        params: Params,
+        area: PixelRect,
+        over: bool,
+    },
+}
+
 struct Passes<'a> {
     device: &'a wgpu::Device,
     encoder: &'a mut wgpu::CommandEncoder,
+    pool: &'a mut TargetPool,
     raster: BoundRaster<'a>,
     effects: &'a Effects,
     nodes: &'a [EffectNode],
     masks: &'a [Masks],
     size: [u32; 2],
     scale: f32,
+    main_passes: usize,
 }
 
 impl Passes<'_> {
@@ -1663,53 +1847,324 @@ impl Passes<'_> {
         self.group_with_load(group, target, batches, wgpu::LoadOp::Load);
     }
 
-    fn group_with_load(
+    fn is_noop_effect(&self, id: EffectId) -> bool {
+        let effect = &self.nodes[id.0 as usize];
+        let masks = self.masks[id.0 as usize];
+        id != EffectId(0)
+            && effect.backdrop.is_empty()
+            && effect.filters.is_empty()
+            && effect.blend == BlendMode::Normal
+            && effect.opacity >= 1.0
+            && masks.composite.is_none()
+    }
+
+    fn effective_child_of(&self, parent: EffectId, mut node: EffectId) -> Option<EffectId> {
+        let mut last_non_noop = None;
+        while node != parent && node != EffectId(0) {
+            if !self.is_noop_effect(node) {
+                last_non_noop = Some(node);
+            }
+            node = self.nodes[node.0 as usize].parent;
+        }
+        (node == parent).then_some(last_non_noop).flatten()
+    }
+
+    fn can_prerender(&self, id: EffectId, batches: &[Batch]) -> bool {
+        let effect = &self.nodes[id.0 as usize];
+        if !effect.backdrop.is_empty() || effect.blend != BlendMode::Normal {
+            return false;
+        }
+        for batch in batches {
+            let mut cur = batch.effect;
+            while cur != id && cur != EffectId(0) {
+                let node = &self.nodes[cur.0 as usize];
+                if !node.backdrop.is_empty() || node.blend != BlendMode::Normal {
+                    return false;
+                }
+                cur = node.parent;
+            }
+        }
+        true
+    }
+
+    fn log_isolated(&self, id: EffectId) {
+        if gpu_trace_enabled() {
+            let effect = &self.nodes[id.0 as usize];
+            let masks = self.masks[id.0 as usize];
+            let will_fast_path = effect.filters.is_empty()
+                && effect.blend == BlendMode::Normal
+                && effect.opacity >= 1.0
+                && masks.composite.is_none();
+            eprintln!(
+                "oxreact-gpu-trace isolated id={} op={:.2} bd={} flt={} blend={:?} comp_mask={} bd_scissor={:?} fast={}",
+                id.0,
+                effect.opacity,
+                effect.backdrop.len(),
+                effect.filters.len(),
+                effect.blend,
+                masks.composite.is_some(),
+                masks.backdrop_scissor,
+                will_fast_path
+            );
+        }
+    }
+
+    fn prepare_backdrop(&mut self, id: EffectId, parent: &Target) -> Option<PassStep<'static>> {
+        let effect = &self.nodes[id.0 as usize];
+        let masks = self.masks[id.0 as usize];
+        let index = masks.backdrop?;
+        let area = masks.backdrop_scissor;
+        if area[2] == 0 || area[3] == 0 {
+            return None;
+        }
+        let max_sigma = effect.backdrop.iter().fold(0.0f32, |acc, f| match *f {
+            oxreact_paint::Filter::Blur(s) => acc.max(s),
+            oxreact_paint::Filter::DropShadow(s) | oxreact_paint::Filter::TextShadow(s) => {
+                acc.max(s.blur)
+            }
+            _ => acc,
+        });
+        let pad = ((max_sigma * self.scale * 3.0).ceil() as u32).min(128);
+        let x0 = area[0].saturating_sub(pad);
+        let y0 = area[1].saturating_sub(pad);
+        let x1 = area[0]
+            .saturating_add(area[2])
+            .saturating_add(pad)
+            .min(self.size[0]);
+        let y1 = area[1]
+            .saturating_add(area[3])
+            .saturating_add(pad)
+            .min(self.size[1]);
+        let crop = [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)];
+        if crop[2] == 0 || crop[3] == 0 {
+            return None;
+        }
+        let original = parent.copy_region_pooled(self.device, self.encoder, self.pool, crop);
+        let filtered = self
+            .effects
+            .filter(
+                self.device,
+                self.encoder,
+                self.pool,
+                original.clone(),
+                [crop[2], crop[3]],
+                self.scale,
+                true,
+            )
+            .apply(&effect.backdrop);
+        let mask = self.mask_cropped(index, area);
+        let params = Params::backdrop_at(effect.opacity, [crop[0], crop[1]], [area[0], area[1]]);
+        let bind =
+            self.effects
+                .bind_inputs(self.device, [&filtered.view, &original.view, &mask.view], params);
+        Some(PassStep::Composite {
+            bind,
+            params,
+            area,
+            over: false,
+        })
+    }
+
+    fn prerender_isolated(&mut self, id: EffectId, batches: &[Batch]) -> Option<PassStep<'static>> {
+        let effect = &self.nodes[id.0 as usize];
+        if effect.opacity <= 0.0 {
+            return None;
+        }
+        self.log_isolated(id);
+        let masks = self.masks[id.0 as usize];
+        if effect.filters.is_empty() && batches.iter().all(|b| b.effect == id) {
+            let area = self.painted_area(id, batches);
+            if area[2] == 0 || area[3] == 0 {
+                return None;
+            }
+            let group = self.pool.acquire(self.device, [area[2], area[3]]);
+            self.raster.draw_in_rect(
+                self.device,
+                &mut group.pass(self.encoder, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+                batches,
+                area,
+            );
+            let mask = masks.composite.map(|index| self.mask_cropped(index, area));
+            let mask_view = mask.as_ref().map_or(&group.view, |mask| &mask.view);
+            let params =
+                Params::opacity_at(effect.opacity, [area[0], area[1]]).with_mask(mask.is_some());
+            let bind =
+                self.effects
+                    .bind_inputs(self.device, [&group.view, &group.view, mask_view], params);
+            return Some(PassStep::Composite {
+                bind,
+                params,
+                area,
+                over: true,
+            });
+        }
+        let area = self.painted_area(id, batches);
+        if effect.filters.is_empty() && (area[2] == 0 || area[3] == 0) {
+            return None;
+        }
+        let group = self.pool.acquire(self.device, self.size);
+        self.group_with_load(
+            id,
+            &group,
+            batches,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        );
+        let filtered = self
+            .effects
+            .filter(
+                self.device,
+                self.encoder,
+                self.pool,
+                group,
+                self.size,
+                self.scale,
+                false,
+            )
+            .apply(&effect.filters);
+        let area = self.painted_area(id, batches);
+        if area[2] == 0 || area[3] == 0 {
+            return None;
+        }
+        let mask = masks.composite.map(|index| self.mask(index, area));
+        let mask_view = mask.as_ref().map_or(&filtered.view, |mask| &mask.view);
+        let params = Params::opacity(effect.opacity).with_mask(mask.is_some());
+        let bind = self.effects.bind_inputs(
+            self.device,
+            [&filtered.view, &filtered.view, mask_view],
+            params,
+        );
+        Some(PassStep::Composite {
+            bind,
+            params,
+            area,
+            over: true,
+        })
+    }
+
+    fn flush_pending(
         &mut self,
         group: EffectId,
         target: &Target,
-        mut batches: &[Batch],
-        mut first_load: wgpu::LoadOp<wgpu::Color>,
+        pending: &mut Vec<PassStep<'_>>,
+        first_load: &mut wgpu::LoadOp<wgpu::Color>,
     ) {
-        while let Some(first) = batches.first() {
-            if first.effect == group {
-                let count = batches
-                    .iter()
-                    .take_while(|batch| batch.effect == group)
-                    .count();
-                let walk = &batches[..count];
-                self.raster.draw(
-                    &mut target.pass(
-                        self.encoder,
-                        std::mem::replace(&mut first_load, wgpu::LoadOp::Load),
-                    ),
-                    walk,
-                    [0, 0, self.size[0], self.size[1]],
-                    0,
-                );
-                batches = &batches[count..];
-            } else {
-                let child = self
-                    .child_of(group, first.effect)
-                    .expect("effect tree encloses its batches");
-                let count = batches
-                    .iter()
-                    .take_while(|batch| self.child_of(group, batch.effect) == Some(child))
-                    .count();
-                self.isolated(child, target, &batches[..count]);
-                batches = &batches[count..];
+        if pending.is_empty() {
+            return;
+        }
+        if group == EffectId(0) {
+            self.main_passes += 1;
+        }
+        let load = std::mem::replace(first_load, wgpu::LoadOp::Load);
+        let full = [0, 0, self.size[0], self.size[1]];
+        let mut pass = target.pass(self.encoder, load);
+        for step in pending.drain(..) {
+            match step {
+                PassStep::Draw(walk) => self.raster.draw(&mut pass, walk, full, 0),
+                PassStep::Composite {
+                    bind,
+                    params,
+                    area,
+                    over,
+                } => self
+                    .effects
+                    .draw_into_pass(&mut pass, &bind, params, over, Some(area)),
             }
         }
     }
 
-    fn child_of(&self, parent: EffectId, mut node: EffectId) -> Option<EffectId> {
-        while node != parent && node != EffectId(0) {
-            let ancestor = self.nodes[node.0 as usize].parent;
-            if ancestor == parent {
-                return Some(node);
+    fn group_with_load<'b>(
+        &mut self,
+        group: EffectId,
+        target: &Target,
+        mut batches: &'b [Batch],
+        mut first_load: wgpu::LoadOp<wgpu::Color>,
+    ) {
+        let mut pending: Vec<PassStep<'b>> = Vec::new();
+        while let Some(first) = batches.first() {
+            let next_child = if first.effect == group {
+                None
+            } else {
+                self.effective_child_of(group, first.effect)
+            };
+            if let Some(child) = next_child {
+                let count = batches
+                    .iter()
+                    .take_while(|batch| {
+                        batch.effect != group
+                            && self.effective_child_of(group, batch.effect) == Some(child)
+                    })
+                    .count();
+                let span = &batches[..count];
+                batches = &batches[count..];
+                if self.can_prerender(child, span) {
+                    if let Some(step) = self.prerender_isolated(child, span) {
+                        pending.push(step);
+                    }
+                    continue;
+                }
+                let effect = &self.nodes[child.0 as usize];
+                let masks = self.masks[child.0 as usize];
+                let will_fast_path = effect.filters.is_empty()
+                    && effect.blend == BlendMode::Normal
+                    && effect.opacity >= 1.0
+                    && masks.composite.is_none();
+                let has_visible_backdrop = masks.backdrop.is_some()
+                    && masks.backdrop_scissor[2] > 0
+                    && masks.backdrop_scissor[3] > 0;
+                if will_fast_path
+                    && has_visible_backdrop
+                    && span.iter().all(|b| b.effect == child)
+                {
+                    if effect.opacity <= 0.0 {
+                        continue;
+                    }
+                    self.flush_pending(group, target, &mut pending, &mut first_load);
+                    if matches!(first_load, wgpu::LoadOp::Clear(_)) {
+                        if group == EffectId(0) {
+                            self.main_passes += 1;
+                        }
+                        drop(target.pass(
+                            self.encoder,
+                            std::mem::replace(&mut first_load, wgpu::LoadOp::Load),
+                        ));
+                    }
+                    self.log_isolated(child);
+                    if let Some(step) = self.prepare_backdrop(child, target) {
+                        pending.push(step);
+                    }
+                    pending.push(PassStep::Draw(span));
+                } else {
+                    self.flush_pending(group, target, &mut pending, &mut first_load);
+                    if matches!(first_load, wgpu::LoadOp::Clear(_)) {
+                        if group == EffectId(0) {
+                            self.main_passes += 1;
+                        }
+                        drop(target.pass(
+                            self.encoder,
+                            std::mem::replace(&mut first_load, wgpu::LoadOp::Load),
+                        ));
+                    }
+                    self.isolated(child, target, span);
+                }
+            } else {
+                let count = batches
+                    .iter()
+                    .take_while(|batch| {
+                        batch.effect == group
+                            || self.effective_child_of(group, batch.effect).is_none()
+                    })
+                    .count();
+                pending.push(PassStep::Draw(&batches[..count]));
+                batches = &batches[count..];
             }
-            node = ancestor;
         }
-        None
+        self.flush_pending(group, target, &mut pending, &mut first_load);
+        if matches!(first_load, wgpu::LoadOp::Clear(_)) {
+            if group == EffectId(0) {
+                self.main_passes += 1;
+            }
+            drop(target.pass(self.encoder, first_load));
+        }
     }
 
     /// Rasterize mask instance `index`. Only `scissor` of the mask is drawn;
@@ -1724,6 +2179,7 @@ impl Passes<'_> {
                 effect: EffectId(0),
                 texture: 0,
                 scissor,
+                bounds: scissor,
                 pipeline: PipelineKind::Solid,
             }],
             [0, 0, w, h],
@@ -1734,7 +2190,7 @@ impl Passes<'_> {
 
     /// Rasterize mask instance `index` tightly into an `[area[2], area[3]]` target.
     fn mask_cropped(&mut self, index: u32, area: PixelRect) -> Target {
-        let mask = Target::new(self.device, [area[2], area[3]]);
+        let mask = self.pool.acquire(self.device, [area[2], area[3]]);
         self.raster.draw_in_rect(
             self.device,
             &mut mask.pass(self.encoder, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
@@ -1743,6 +2199,7 @@ impl Passes<'_> {
                 effect: EffectId(0),
                 texture: 0,
                 scissor: area,
+                bounds: area,
                 pipeline: PipelineKind::Solid,
             }],
             area,
@@ -1775,7 +2232,7 @@ impl Passes<'_> {
                 }
                 node = nested.parent;
             }
-            let [x, y, w, h] = batch.scissor;
+            let [x, y, w, h] = batch.bounds;
             let [right, bottom] = [x + w, y + h];
             area = Some(area.map_or([x, y, right, bottom], |[left, top, r, b]| {
                 [left.min(x), top.min(y), r.max(right), b.max(bottom)]
@@ -1830,12 +2287,14 @@ impl Passes<'_> {
                     .min(self.size[1]);
                 let crop = [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)];
                 if crop[2] > 0 && crop[3] > 0 {
-                    let original = parent.copy_region(self.device, self.encoder, crop);
+                    let original =
+                        parent.copy_region_pooled(self.device, self.encoder, self.pool, crop);
                     let filtered = self
                         .effects
                         .filter(
                             self.device,
                             self.encoder,
+                            self.pool,
                             original.clone(),
                             [crop[2], crop[3]],
                             self.scale,
@@ -1866,7 +2325,7 @@ impl Passes<'_> {
             if area[2] == 0 || area[3] == 0 {
                 return;
             }
-            let group = Target::new(self.device, [area[2], area[3]]);
+            let group = self.pool.acquire(self.device, [area[2], area[3]]);
             self.raster.draw_in_rect(
                 self.device,
                 &mut group.pass(self.encoder, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
@@ -1887,7 +2346,13 @@ impl Passes<'_> {
             );
             return;
         }
-        let group = Target::new(self.device, self.size);
+        if effect.filters.is_empty() && effect.blend == BlendMode::Normal {
+            let area = self.painted_area(id, batches);
+            if area[2] == 0 || area[3] == 0 {
+                return;
+            }
+        }
+        let group = self.pool.acquire(self.device, self.size);
         drop(group.pass(self.encoder, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
         self.group(id, &group, batches);
         let filtered = self
@@ -1895,6 +2360,7 @@ impl Passes<'_> {
             .filter(
                 self.device,
                 self.encoder,
+                self.pool,
                 group,
                 self.size,
                 self.scale,

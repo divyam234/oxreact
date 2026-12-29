@@ -376,6 +376,7 @@ impl Paths {
         placeholder: &wgpu::TextureView,
         frame: &Frame,
         scale: f64,
+        viewport: [u32; 2],
         matrices: &[Matrix],
         cache: &mut PathCache,
     ) -> Result<Self, Error> {
@@ -384,6 +385,41 @@ impl Paths {
             clips: vec![None; frame.property_trees.clips.len()],
             items: vec![None; frame.display_list.len()],
         };
+        let effects = &frame.property_trees.effects;
+        let effect_invisible: Vec<bool> = (0..effects.len())
+            .map(|i| {
+                let mut cur = i;
+                for _ in 0..effects.len() {
+                    let node = &effects[cur];
+                    if node.opacity <= 0.0 {
+                        return true;
+                    }
+                    if cur == 0 {
+                        break;
+                    }
+                    cur = node.parent.0 as usize;
+                }
+                false
+            })
+            .collect();
+        let effect_has_filter: Vec<bool> = (0..effects.len())
+            .map(|i| {
+                let mut cur = i;
+                for _ in 0..effects.len() {
+                    let node = &effects[cur];
+                    if !node.filters.is_empty() {
+                        return true;
+                    }
+                    if cur == 0 {
+                        break;
+                    }
+                    cur = node.parent.0 as usize;
+                }
+                false
+            })
+            .collect();
+        let css_w = viewport[0] as f32 / scale as f32;
+        let css_h = viewport[1] as f32 / scale as f32;
         let clips = frame
             .property_trees
             .clips
@@ -401,11 +437,35 @@ impl Paths {
             .iter()
             .enumerate()
             .filter_map(|(index, item)| {
-                if let Primitive::Path(path) = &item.primitive {
-                    Some((index, Source::Item(path), item.properties.transform.0))
-                } else {
-                    None
+                let Primitive::Path(path) = &item.primitive else {
+                    return None;
+                };
+                let eff = item.properties.effect.0 as usize;
+                if effect_invisible[eff] {
+                    return None;
                 }
+                let space = item.properties.transform.0;
+                if !effect_has_filter[eff] {
+                    let sb = Source::Item(path).bounds();
+                    if sb.is_finite() && sb.width() > 0.0 && sb.height() > 0.0 {
+                        let local_rect = Rect::new(
+                            sb.x0 as f32,
+                            sb.y0 as f32,
+                            sb.width() as f32,
+                            sb.height() as f32,
+                        );
+                        if let Some(p) =
+                            oxreact_paint::project_bounds(local_rect, matrices[space as usize])
+                            && (p.max_x() < -2.0
+                                || p.max_y() < -2.0
+                                || p.origin.x > css_w + 2.0
+                                || p.origin.y > css_h + 2.0)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                Some((index, Source::Item(path), space))
             });
         let limit = device.limits().max_texture_dimension_2d;
         let mut jobs: Vec<_> = clips

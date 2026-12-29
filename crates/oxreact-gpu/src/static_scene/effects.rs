@@ -94,12 +94,56 @@ impl Params {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct TargetPool {
+    free: Vec<([u32; 2], Target)>,
+    in_use: Vec<([u32; 2], Target)>,
+    total_bytes: u64,
+}
+
+impl TargetPool {
+    const MAX_TARGETS: usize = 32;
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    pub fn reset(&mut self) {
+        self.free.append(&mut self.in_use);
+    }
+
+    pub fn clear(&mut self) {
+        self.free.clear();
+        self.in_use.clear();
+        self.total_bytes = 0;
+    }
+
+    pub fn acquire(&mut self, device: &wgpu::Device, size: [u32; 2]) -> Target {
+        if let Some(pos) = self.free.iter().position(|(s, _)| *s == size) {
+            let entry = self.free.swap_remove(pos);
+            let target = entry.1.clone();
+            self.in_use.push(entry);
+            return target;
+        }
+        let target = Target::new(device, size);
+        let bytes = u64::from(size[0]).saturating_mul(u64::from(size[1])) * 4;
+        let count = self.free.len() + self.in_use.len();
+        if count < Self::MAX_TARGETS && self.total_bytes.saturating_add(bytes) <= Self::MAX_BYTES {
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+            self.in_use.push((size, target.clone()));
+        }
+        target
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Effects {
     bindings: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     replace: wgpu::RenderPipeline,
     over: wgpu::RenderPipeline,
+    resample: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
+    backdrop: wgpu::RenderPipeline,
+    opacity_over: wgpu::RenderPipeline,
+    opacity_replace: wgpu::RenderPipeline,
 }
 
 impl Effects {
@@ -141,29 +185,24 @@ impl Effects {
             bind_group_layouts: &[Some(&bindings)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("oxreact effect shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{}\n{}",
-                    crate::TEXT_COVERAGE_WGSL,
-                    include_str!("../../shaders/effects.wgsl")
-                )
-                .into(),
-            ),
-        });
-        let pipeline = |label, blend| {
+        let make_shader = |label, wgsl: &str| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            })
+        };
+        let pipeline_with = |shader: &wgpu::ShaderModule, label, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
-                    module: &shader,
+                    module: shader,
                     entry_point: Some("vertex"),
                     buffers: &[],
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &shader,
+                    module: shader,
                     entry_point: Some("draw"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
@@ -179,12 +218,37 @@ impl Effects {
                 cache: None,
             })
         };
+        let full_wgsl = format!(
+            "{}\n{}",
+            crate::TEXT_COVERAGE_WGSL,
+            include_str!("../../shaders/effects.wgsl")
+        );
+        let shader = make_shader("oxreact effect shader", &full_wgsl);
+        let resample_shader = make_shader(
+            "oxreact effect resample shader",
+            include_str!("../../shaders/effects_resample.wgsl"),
+        );
+        let blur_shader = make_shader(
+            "oxreact effect blur shader",
+            include_str!("../../shaders/effects_blur.wgsl"),
+        );
+        let backdrop_shader = make_shader(
+            "oxreact effect backdrop shader",
+            include_str!("../../shaders/effects_backdrop.wgsl"),
+        );
+        let opacity_shader = make_shader(
+            "oxreact effect opacity shader",
+            include_str!("../../shaders/effects_opacity.wgsl"),
+        );
+        let over_blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         Self {
-            replace: pipeline("oxreact effect replace", None),
-            over: pipeline(
-                "oxreact effect over",
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            ),
+            replace: pipeline_with(&shader, "oxreact effect replace", None),
+            over: pipeline_with(&shader, "oxreact effect over", over_blend),
+            resample: pipeline_with(&resample_shader, "oxreact effect resample", None),
+            blur: pipeline_with(&blur_shader, "oxreact effect blur", None),
+            backdrop: pipeline_with(&backdrop_shader, "oxreact effect backdrop", None),
+            opacity_over: pipeline_with(&opacity_shader, "oxreact effect opacity over", over_blend),
+            opacity_replace: pipeline_with(&opacity_shader, "oxreact effect opacity replace", None),
             bindings,
             sampler,
         }
@@ -202,22 +266,18 @@ impl Effects {
         self.draw_in(device, encoder, target, inputs, params, over, None);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_replace_in(
+    pub fn bind_inputs(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &Target,
         inputs: [&wgpu::TextureView; 3],
         params: Params,
-        area: PixelRect,
-    ) {
+    ) -> wgpu::BindGroup {
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("oxreact effect parameters"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("oxreact effect inputs"),
             layout: &self.bindings,
             entries: &[
@@ -242,13 +302,47 @@ impl Effects {
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
-        });
-        let mut pass = target.pass(encoder, wgpu::LoadOp::Load);
-        let [x, y, width, height] = area;
-        pass.set_scissor_rect(x, y, width, height);
-        pass.set_pipeline(&self.replace);
-        pass.set_bind_group(0, &bind, &[]);
+        })
+    }
+
+    pub fn draw_into_pass(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        bind: &wgpu::BindGroup,
+        params: Params,
+        over: bool,
+        area: Option<PixelRect>,
+    ) {
+        if let Some([x, y, width, height]) = area {
+            pass.set_scissor_rect(x, y, width, height);
+        }
+        let pipeline = match (params.options[0], over) {
+            (5, false) => &self.backdrop,
+            (10, false) => &self.resample,
+            (2, false) => &self.blur,
+            (0, true) => &self.opacity_over,
+            (0, false) => &self.opacity_replace,
+            (_, true) => &self.over,
+            (_, false) => &self.replace,
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_replace_in(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &Target,
+        inputs: [&wgpu::TextureView; 3],
+        params: Params,
+        area: PixelRect,
+    ) {
+        let bind = self.bind_inputs(device, inputs, params);
+        let mut pass = target.pass(encoder, wgpu::LoadOp::Load);
+        self.draw_into_pass(&mut pass, &bind, params, false, Some(area));
     }
 
     /// Like `draw`, limited to `area` of the target when one is given.
@@ -263,37 +357,7 @@ impl Effects {
         over: bool,
         area: Option<PixelRect>,
     ) {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("oxreact effect parameters"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("oxreact effect inputs"),
-            layout: &self.bindings,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(inputs[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(inputs[1]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(inputs[2]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        let bind = self.bind_inputs(device, inputs, params);
         let mut pass = target.pass(
             encoder,
             if over {
@@ -302,18 +366,14 @@ impl Effects {
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
             },
         );
-        if let Some([x, y, width, height]) = area {
-            pass.set_scissor_rect(x, y, width, height);
-        }
-        pass.set_pipeline(if over { &self.over } else { &self.replace });
-        pass.set_bind_group(0, &bind, &[]);
-        pass.draw(0..3, 0..1);
+        self.draw_into_pass(&mut pass, &bind, params, over, area);
     }
 
     pub fn filter<'a>(
         &'a self,
         device: &'a wgpu::Device,
         encoder: &'a mut wgpu::CommandEncoder,
+        pool: &'a mut TargetPool,
         source: Target,
         size: [u32; 2],
         scale: f32,
@@ -323,6 +383,7 @@ impl Effects {
             effects: self,
             device,
             encoder,
+            pool,
             source,
             size,
             scale,
@@ -392,8 +453,9 @@ impl Effects {
             false,
         );
         let filters: Vec<_> = filters.iter().copied().map(Filter::from).collect();
+        let mut pool = TargetPool::default();
         let filtered = self
-            .filter(device, &mut encoder, premultiplied, size, 1.0, false)
+            .filter(device, &mut encoder, &mut pool, premultiplied, size, 1.0, false)
             .apply(&filters);
         let straight = Target::new(device, size);
         self.draw(
@@ -416,6 +478,7 @@ pub(super) struct Filters<'a> {
     effects: &'a Effects,
     device: &'a wgpu::Device,
     encoder: &'a mut wgpu::CommandEncoder,
+    pool: &'a mut TargetPool,
     source: Target,
     size: [u32; 2],
     scale: f32,
@@ -486,7 +549,7 @@ impl Filters<'_> {
             };
             let horizontal = self.pass(params, &self.source.view.clone());
             params.options[1] = 1;
-            let vertical = Target::new(self.device, self.size);
+            let vertical = self.pool.acquire(self.device, self.size);
             self.effects.draw(
                 self.device,
                 self.encoder,
@@ -505,7 +568,7 @@ impl Filters<'_> {
         let mut steps = 0u32;
         while eff_sigma > 4.0 && steps < 4 && cur_size[0] > 4 && cur_size[1] > 4 {
             let next_size = [cur_size[0].div_ceil(2), cur_size[1].div_ceil(2)];
-            let next = Target::new(self.device, next_size);
+            let next = self.pool.acquire(self.device, next_size);
             self.effects.draw(
                 self.device,
                 self.encoder,
@@ -523,7 +586,7 @@ impl Filters<'_> {
             options: [2, 0, self.backdrop as u32, 0],
             ..Params::opacity(eff_sigma)
         };
-        let horizontal = Target::new(self.device, cur_size);
+        let horizontal = self.pool.acquire(self.device, cur_size);
         self.effects.draw(
             self.device,
             self.encoder,
@@ -533,7 +596,7 @@ impl Filters<'_> {
             false,
         );
         params.options[1] = 1;
-        let vertical = Target::new(self.device, cur_size);
+        let vertical = self.pool.acquire(self.device, cur_size);
         self.effects.draw(
             self.device,
             self.encoder,
@@ -542,7 +605,7 @@ impl Filters<'_> {
             params,
             false,
         );
-        let upsampled = Target::new(self.device, self.size);
+        let upsampled = self.pool.acquire(self.device, self.size);
         self.effects.draw(
             self.device,
             self.encoder,
@@ -555,7 +618,7 @@ impl Filters<'_> {
     }
 
     fn pass(&mut self, params: Params, secondary: &wgpu::TextureView) -> Target {
-        let target = Target::new(self.device, self.size);
+        let target = self.pool.acquire(self.device, self.size);
         self.effects.draw(
             self.device,
             self.encoder,

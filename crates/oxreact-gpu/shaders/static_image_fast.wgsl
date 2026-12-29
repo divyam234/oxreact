@@ -38,7 +38,7 @@ struct Vertex {
     @builtin(position) position: vec4f,
     @location(0) texel: vec2f,
     @location(1) @interpolate(flat) texel_bounds: vec4f,
-    @location(2) @interpolate(flat) mode: u32,
+    @location(2) @interpolate(flat) mode_alpha: vec2f,
 }
 
 @vertex
@@ -57,13 +57,19 @@ fn vertex(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) index:
     let texel = sample_rect.xy + uv * sample_rect.zw;
     let texel_bounds = vec4f(texels.xy + 0.5, texels.xy + texels.zw - 0.5);
     let mode = select(2u, 1u, (items[index].flags.w & 4u) != 0u);
-    return Vertex(vec4f(ndc, 0.0, world.w), texel, texel_bounds, mode);
+    return Vertex(
+        vec4f(ndc, 0.0, world.w),
+        texel,
+        texel_bounds,
+        vec2f(f32(mode), items[index].colors[0].a),
+    );
 }
 
 @fragment
 fn draw_image_fast(in: Vertex) -> @location(0) vec4f {
+    let mode = u32(in.mode_alpha.x);
     let clamped = clamp(in.texel, in.texel_bounds.xy, in.texel_bounds.zw);
-    let sample = select(clamped, floor(clamped * 16.0 + 1e-4) / 16.0, in.mode == 2u);
+    let sample = select(clamped, floor(clamped * 16.0 + 1e-4) / 16.0, mode == 2u);
     let sampled = textureSampleLevel(image, linear_sampler, sample / vec2f(textureDimensions(image)), 0.0);
-    return select(sampled, vec4f(sampled.rgb, 1.0), in.mode == 1u);
+    return select(sampled, vec4f(sampled.rgb, 1.0), mode == 1u) * in.mode_alpha.y;
 }

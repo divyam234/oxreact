@@ -139,17 +139,71 @@ fn is_affine_2d(world: Matrix) -> bool {
     world[0][3] == 0.0 && world[1][3] == 0.0 && world[3][3] == 1.0 && inverse_plane(world).is_some()
 }
 
-fn exact_integer_scissor(rect: Rect, world: Matrix, scale: f32) -> bool {
-    if rect.size.width < 0.0 || rect.size.height < 0.0 || !pixel_aligned(world, scale) {
+fn axis_aligned_2d(world: Matrix) -> bool {
+    world[0][1] == 0.0
+        && world[0][2] == 0.0
+        && world[0][3] == 0.0
+        && world[1][0] == 0.0
+        && world[1][2] == 0.0
+        && world[1][3] == 0.0
+        && world[3][3] == 1.0
+        && world[0][0] > 0.0
+        && world[1][1] > 0.0
+}
+
+fn clip_device_box(rect: Rect, world: Matrix, scale: f32, axes: [bool; 2]) -> [f64; 4] {
+    let s = f64::from(scale);
+    let sx = f64::from(world[0][0]);
+    let sy = f64::from(world[1][1]);
+    let tx = f64::from(world[3][0]);
+    let ty = f64::from(world[3][1]);
+    let (x0, x1) = if axes[0] {
+        let a = (f64::from(rect.origin.x) * sx + tx) * s;
+        let b = (f64::from(rect.max_x()) * sx + tx) * s;
+        (a.min(b), a.max(b))
+    } else {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    };
+    let (y0, y1) = if axes[1] {
+        let a = (f64::from(rect.origin.y) * sy + ty) * s;
+        let b = (f64::from(rect.max_y()) * sy + ty) * s;
+        (a.min(b), a.max(b))
+    } else {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    };
+    [x0, y0, x1, y1]
+}
+
+fn is_near_int(v: f64) -> bool {
+    v.is_finite() && (v - v.round()).abs() <= 1e-3
+}
+
+fn snap_near_int(v: f64) -> f64 {
+    if is_near_int(v) { v.round() } else { v }
+}
+
+fn encloses_box(outer: [f64; 4], inner: [f64; 4]) -> bool {
+    outer[0] <= inner[0] + 1e-3
+        && outer[1] <= inner[1] + 1e-3
+        && outer[2] >= inner[2] - 1e-3
+        && outer[3] >= inner[3] - 1e-3
+}
+
+fn intersect_box(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
+fn exact_integer_scissor_axes(rect: Rect, world: Matrix, scale: f32, axes: [bool; 2]) -> bool {
+    if rect.size.width < 0.0 || rect.size.height < 0.0 || !axis_aligned_2d(world) {
         return false;
     }
-    let edges = [
-        (rect.origin.x + world[3][0]) * scale,
-        (rect.origin.y + world[3][1]) * scale,
-        (rect.max_x() + world[3][0]) * scale,
-        (rect.max_y() + world[3][1]) * scale,
-    ];
-    edges.iter().all(|e| e.is_finite() && e.fract() == 0.0)
+    let [x0, y0, x1, y1] = clip_device_box(rect, world, scale, axes);
+    (!axes[0] || (is_near_int(x0) && is_near_int(x1)))
+        && (!axes[1] || (is_near_int(y0) && is_near_int(y1)))
+}
+
+fn exact_integer_scissor(rect: Rect, world: Matrix, scale: f32) -> bool {
+    exact_integer_scissor_axes(rect, world, scale, [true, true])
 }
 
 fn is_uniform_solid_border(inst: &Instance) -> bool {
@@ -178,6 +232,14 @@ pub(super) enum PipelineKind {
     TextFast,
     ShadowFast,
     BorderFast,
+    GradientFast,
+    PathFast,
+    SolidRClipFast,
+    ImageRClipFast,
+    TextRClipFast,
+    ShadowRClipFast,
+    BorderRClipFast,
+    GradientRClipFast,
     Solid,
     Image,
     Text,
@@ -190,7 +252,49 @@ pub(super) struct Batch {
     pub effect: EffectId,
     pub texture: usize,
     pub scissor: [u32; 4],
+    pub bounds: [u32; 4],
     pub pipeline: PipelineKind,
+}
+
+fn instance_pixel_bounds(
+    bounds: [f32; 4],
+    world: Matrix,
+    scale: f32,
+    clamp_to: [u32; 4],
+) -> Option<[u32; 4]> {
+    let rect = Rect::new(bounds[0], bounds[1], bounds[2], bounds[3]);
+    let Some(projected) = oxreact_paint::project_bounds(rect, world) else {
+        return Some(clamp_to);
+    };
+    if projected.size.width <= 0.0 || projected.size.height <= 0.0 {
+        return None;
+    }
+    let s = f64::from(scale);
+    let min_x = f64::from(clamp_to[0]);
+    let min_y = f64::from(clamp_to[1]);
+    let max_x = f64::from(clamp_to[0].saturating_add(clamp_to[2]));
+    let max_y = f64::from(clamp_to[1].saturating_add(clamp_to[3]));
+    let x0 = (f64::from(projected.origin.x) * s)
+        .floor()
+        .clamp(min_x, max_x) as u32;
+    let y0 = (f64::from(projected.origin.y) * s)
+        .floor()
+        .clamp(min_y, max_y) as u32;
+    let x1 = (f64::from(projected.max_x()) * s)
+        .ceil()
+        .clamp(min_x, max_x) as u32;
+    let y1 = (f64::from(projected.max_y()) * s)
+        .ceil()
+        .clamp(min_y, max_y) as u32;
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+fn union_rect(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let x0 = a[0].min(b[0]);
+    let y0 = a[1].min(b[1]);
+    let x1 = (a[0] + a[2]).max(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).max(b[1] + b[3]);
+    [x0, y0, x1 - x0, y1 - y0]
 }
 
 fn needs_isolation(effect: &oxreact_paint::EffectNode) -> bool {
@@ -214,6 +318,8 @@ pub(super) struct Prepared {
     pub matrices: Vec<Matrix>,
     pub clips: Vec<Clip>,
     pub masks: Vec<Masks>,
+    scale: f32,
+    no_early_clip: Vec<bool>,
 }
 
 fn border_instance(
@@ -267,8 +373,16 @@ impl Prepared {
         let scale = viewport.scale as f32;
         let list = &frame.frame.display_list;
         let props = &frame.frame.property_trees;
+        let full_box = [
+            0.0,
+            0.0,
+            f64::from(viewport.device[0]),
+            f64::from(viewport.device[1]),
+        ];
         let mut scissor = Vec::with_capacity(props.clips.len());
         let mut exact_scissor = Vec::with_capacity(props.clips.len());
+        let mut single_rclip: Vec<Option<u32>> = Vec::with_capacity(props.clips.len());
+        let mut clip_boxes: Vec<[f64; 4]> = Vec::with_capacity(props.clips.len());
         let mut clips = Vec::with_capacity(props.clips.len());
         for (index, node) in props.clips.iter().enumerate() {
             let mut clip = Clip::zeroed();
@@ -278,6 +392,11 @@ impl Prepared {
                 viewport.device[0],
                 viewport.device[1],
             ]);
+            let parent_box = clip_boxes
+                .get(node.parent.0 as usize)
+                .copied()
+                .unwrap_or(full_box);
+            let mut cur_box = parent_box;
             let parent_exact = if index == 0 {
                 true
             } else {
@@ -286,32 +405,95 @@ impl Prepared {
                     .copied()
                     .unwrap_or(false)
             };
+            let parent_rclip = if index == 0 {
+                None
+            } else {
+                single_rclip
+                    .get(node.parent.0 as usize)
+                    .copied()
+                    .flatten()
+            };
             let mut is_exact = false;
+            let mut rclip: Option<u32> = None;
             clip.flags[0] = node.parent.0;
             let world = matrices[node.space.0 as usize];
             if let Some(inverse) = inverse_plane(world) {
                 clip.inverse = inverse;
                 match &node.shape {
                     Some(ClipShape::RoundedRect(shape)) => {
-                        let shape = snap_shape(*shape, world, scale);
-                        clip.shape = rect(shape.rect);
-                        clip.radii = radii(shape);
+                        let shape_radii = radii(*shape);
+                        let (snapped_rect, snapped_radii) = if shape_radii == [[0.0; 4]; 2] {
+                            (snap_clip_rect(shape.rect, world, scale), [[0.0; 4]; 2])
+                        } else {
+                            let s = snap_shape(*shape, world, scale);
+                            (s.rect, radii(s))
+                        };
+                        clip.shape = rect(snapped_rect);
+                        clip.radii = snapped_radii;
+                        let self_box = axis_aligned_2d(world)
+                            .then(|| clip_device_box(snapped_rect, world, scale, [true, true]));
+                        if let Some(b) = self_box {
+                            cur_box = intersect_box(parent_box, b);
+                        }
                         // Square overflow takes the same scissor fast path as a rect.
                         if clip.radii == [[0.0; 4]; 2] {
-                            bounds = scissor_rect(bounds, shape.rect, world, scale);
-                            is_exact =
-                                parent_exact && exact_integer_scissor(shape.rect, world, scale);
+                            let redundant = self_box.is_some_and(|b| encloses_box(b, parent_box));
+                            if redundant {
+                                is_exact = parent_exact;
+                                rclip = parent_rclip;
+                            } else {
+                                bounds = scissor_rect(bounds, snapped_rect, world, scale);
+                                let exact_self = exact_integer_scissor(snapped_rect, world, scale);
+                                is_exact = parent_exact && exact_self;
+                                if exact_self {
+                                    rclip = parent_rclip;
+                                }
+                            }
+                        } else if parent_exact && is_affine_2d(world) {
+                            rclip = Some(index as u32);
                         }
                     }
                     Some(ClipShape::Rect(shape)) => {
-                        let shape = snap_box(*shape, world, scale);
+                        let shape = snap_clip_rect(*shape, world, scale);
                         clip.shape = rect(shape);
-                        bounds = scissor_rect(bounds, shape, world, scale);
-                        is_exact = parent_exact && exact_integer_scissor(shape, world, scale);
+                        let self_box = axis_aligned_2d(world)
+                            .then(|| clip_device_box(shape, world, scale, [true, true]));
+                        if let Some(b) = self_box {
+                            cur_box = intersect_box(parent_box, b);
+                        }
+                        let redundant = self_box.is_some_and(|b| encloses_box(b, parent_box));
+                        if redundant {
+                            is_exact = parent_exact;
+                            rclip = parent_rclip;
+                        } else {
+                            bounds = scissor_rect(bounds, shape, world, scale);
+                            let exact_self = exact_integer_scissor(shape, world, scale);
+                            is_exact = parent_exact && exact_self;
+                            if exact_self {
+                                rclip = parent_rclip;
+                            }
+                        }
                     }
                     Some(ClipShape::AxisAligned { rect: shape, axes }) => {
-                        clip.shape = rect(snap_box(*shape, world, scale));
+                        let snapped = snap_clip_rect(*shape, world, scale);
+                        clip.shape = rect(snapped);
                         clip.flags[1..].copy_from_slice(&[1, axes[0] as u32, axes[1] as u32]);
+                        if axis_aligned_2d(world) {
+                            let b = clip_device_box(snapped, world, scale, *axes);
+                            cur_box = intersect_box(parent_box, b);
+                            if encloses_box(b, parent_box) {
+                                is_exact = parent_exact;
+                                rclip = parent_rclip;
+                            } else {
+                                bounds = scissor_rect_axes(bounds, snapped, world, scale, *axes);
+                                let exact_self =
+                                    exact_integer_scissor_axes(snapped, world, scale, *axes);
+                                is_exact = parent_exact && exact_self;
+                                if exact_self {
+                                    rclip = parent_rclip;
+                                }
+                            }
+                        }
                     }
                     Some(ClipShape::Path(..)) => {
                         if let Some(sprite) = paths.clips[index] {
@@ -325,6 +507,7 @@ impl Prepared {
                     }
                     None => {
                         is_exact = parent_exact;
+                        rclip = parent_rclip;
                     }
                 }
             } else {
@@ -332,9 +515,55 @@ impl Prepared {
             }
             scissor.push(bounds);
             exact_scissor.push(is_exact);
+            single_rclip.push(rclip);
+            clip_boxes.push(cur_box);
             clips.push(clip);
         }
-        let ramps = Ramps::new(device, queue, list, placeholder)?;
+        let effect_invisible: Vec<bool> = (0..props.effects.len())
+            .map(|i| {
+                let mut cur = i;
+                for _ in 0..props.effects.len() {
+                    let node = &props.effects[cur];
+                    if node.opacity <= 0.0 {
+                        return true;
+                    }
+                    if cur == 0 {
+                        break;
+                    }
+                    cur = node.parent.0 as usize;
+                }
+                false
+            })
+            .collect();
+        let effect_no_early_clip: Vec<bool> = (0..props.effects.len())
+            .map(|i| {
+                let mut cur = i;
+                for _ in 0..props.effects.len() {
+                    let node = &props.effects[cur];
+                    if !node.filters.is_empty()
+                        || node.blend != oxreact_types::fragment::BlendMode::Normal
+                    {
+                        return true;
+                    }
+                    if cur == 0 {
+                        break;
+                    }
+                    cur = node.parent.0 as usize;
+                }
+                false
+            })
+            .collect();
+        let ramps = Ramps::new(
+            device,
+            queue,
+            list,
+            placeholder,
+            &matrices,
+            &scissor,
+            &effect_invisible,
+            &effect_no_early_clip,
+            scale,
+        )?;
         let mut scene = Self {
             instances: Vec::new(),
             batches: Vec::new(),
@@ -342,6 +571,8 @@ impl Prepared {
             matrices,
             clips,
             masks: Vec::new(),
+            scale,
+            no_early_clip: effect_no_early_clip.clone(),
         };
         let prefix = frame.frame.resource_updates;
         let full = [0, 0, viewport.device[0], viewport.device[1]];
@@ -354,17 +585,111 @@ impl Prepared {
                 props.effects[cur.0 as usize].clip
             })
             .collect();
+        let mut child_effect_count = vec![0usize; props.effects.len()];
+        for (i, eff) in props.effects.iter().enumerate().skip(1) {
+            let p = eff.parent.0 as usize;
+            if p < child_effect_count.len() {
+                child_effect_count[p] += 1;
+            }
+            let _ = i;
+        }
+        let mut effect_item_count = vec![0usize; props.effects.len()];
+        let mut effect_single_item = vec![None; props.effects.len()];
+        for (i, item) in list.iter().enumerate() {
+            let e = item.properties.effect.0 as usize;
+            effect_item_count[e] += 1;
+            if effect_item_count[e] == 1 {
+                effect_single_item[e] = Some(i);
+            }
+        }
+        let inlined_opacity: Vec<Option<f32>> = (0..props.effects.len())
+            .map(|i| {
+                if i == 0 || effect_invisible[i] || child_effect_count[i] != 0 {
+                    return None;
+                }
+                if effect_item_count[i] != 1 {
+                    return None;
+                }
+                let effect = &props.effects[i];
+                if effect.opacity <= 0.0
+                    || effect.opacity >= 1.0
+                    || !effect.filters.is_empty()
+                    || !effect.backdrop.is_empty()
+                    || effect.blend != oxreact_types::fragment::BlendMode::Normal
+                {
+                    return None;
+                }
+                let item_idx = effect_single_item[i]?;
+                let item = &list[item_idx];
+                if clip_stop(&props.clips, item.properties.clip, effect.clip) != effect.clip {
+                    return None;
+                }
+                let eligible = match &item.primitive {
+                    Primitive::RoundedRect { .. }
+                    | Primitive::Border { .. }
+                    | Primitive::Shadow { .. } => true,
+                    Primitive::Image(img) => {
+                        let stop_parent = clip_stop(
+                            &props.clips,
+                            item.properties.clip,
+                            isolated_clip[effect.parent.0 as usize],
+                        );
+                        img.sampling == SamplingMode::Linear
+                            && !matches!(img.source, ImageSource::Canvas { .. })
+                            && img.dst.size.width > 0.0
+                            && img.dst.size.height > 0.0
+                            && is_affine_2d(scene.matrices[item.properties.transform.0 as usize])
+                            && ((stop_parent == ClipId(0)
+                                && (exact_scissor[item.properties.clip.0 as usize]
+                                    || single_rclip[item.properties.clip.0 as usize].is_some()))
+                                || item.properties.clip == stop_parent)
+                    }
+                    _ => false,
+                };
+                eligible.then_some(effect.opacity)
+            })
+            .collect();
+        let flattened_effect: Vec<EffectId> = (0..props.effects.len())
+            .map(|i| {
+                let mut cur = EffectId(i as u32);
+                while cur != EffectId(0) {
+                    let node = &props.effects[cur.0 as usize];
+                    let is_noop = (!needs_isolation(node)
+                        || inlined_opacity[cur.0 as usize].is_some())
+                        && node.backdrop.is_empty();
+                    if !is_noop {
+                        break;
+                    }
+                    cur = node.parent;
+                }
+                cur
+            })
+            .collect();
         let order = depth::paint_order(list, props, &scene.matrices, warned_3d);
         let scrolls = &props.scrolls;
         for index in order {
             let item = &list[index];
             let props_ref = item.properties;
+            if effect_invisible[props_ref.effect.0 as usize] {
+                continue;
+            }
+            let (effective_effect, inline_alpha) =
+                if let Some(op) = inlined_opacity[props_ref.effect.0 as usize] {
+                    (
+                        flattened_effect
+                            [props.effects[props_ref.effect.0 as usize].parent.0 as usize],
+                        op,
+                    )
+                } else {
+                    (flattened_effect[props_ref.effect.0 as usize], 1.0)
+                };
             let stop = clip_stop(
                 &props.clips,
                 props_ref.clip,
-                isolated_clip[props_ref.effect.0 as usize],
+                isolated_clip[effective_effect.0 as usize],
             );
-            let scissor = if stop == ClipId(0) {
+            let no_early_clip = effect_no_early_clip[effective_effect.0 as usize];
+            let scissor = if stop == ClipId(0) || !no_early_clip {
                 scissor[props_ref.clip.0 as usize]
             } else {
                 full
@@ -377,7 +702,14 @@ impl Prepared {
             if stop == ClipId(0) && exact_scissor[props_ref.clip.0 as usize] {
                 draw.clip_stop[0] = draw.flags[1];
             }
-            let props = props_ref;
+            if stop == ClipId(0)
+                && draw.flags[1] != draw.clip_stop[0]
+                && let Some(rid) = single_rclip[props_ref.clip.0 as usize]
+            {
+                draw.clip_stop[1] = rid;
+            }
+            let mut props = props_ref;
+            props.effect = effective_effect;
             match &item.primitive {
                 Primitive::RoundedRect { shape, color } => {
                     let mut shape = *shape;
@@ -393,6 +725,7 @@ impl Prepared {
                     }
                     draw.shape(shape);
                     draw.colors[0] = srgb(*color);
+                    draw.colors[0][3] *= inline_alpha;
                     scene.push(draw, props.effect, 0, scissor);
                 }
                 Primitive::Scrollbar { scroll, bar } => {
@@ -440,7 +773,16 @@ impl Prepared {
                 }
                 Primitive::Border { shape, sides } => {
                     let world = scene.matrices[props.transform.0 as usize];
-                    if let Some(border) = border_instance(draw, *shape, *sides, world, scale) {
+                    if let Some(mut border) = border_instance(draw, *shape, *sides, world, scale) {
+                        if inline_alpha < 1.0 {
+                            for c in &mut border.colors {
+                                c[3] *= inline_alpha;
+                            }
+                            border.texels[3] *= inline_alpha;
+                            border.sample_rect[3] *= inline_alpha;
+                            border.tile[3] *= inline_alpha;
+                            border.period[3] *= inline_alpha;
+                        }
                         scene.push(border, props.effect, 0, scissor);
                     }
                 }
@@ -459,6 +801,7 @@ impl Prepared {
                     shifted.rect.origin.y += shadow.offset.y;
                     draw.shape(shifted);
                     draw.colors[0] = srgb(shadow.color);
+                    draw.colors[0][3] *= inline_alpha;
                     draw.params[0] = shadow.blur * 0.5;
                     scene.push(draw, props.effect, 0, scissor);
                 }
@@ -486,6 +829,7 @@ impl Prepared {
                 } => match layer.image {
                     BackgroundImage::Gradient(_) => {
                         if let Some(ramp) = ramps.rows.get(&index) {
+                            let orig_rect = shape.rect;
                             let shape = snap_shape(
                                 *shape,
                                 scene.matrices[props.transform.0 as usize],
@@ -493,7 +837,16 @@ impl Prepared {
                             );
                             draw.gradient(shape, ramp.geometry, ramp.range, ramp.repeating);
                             draw.flags[3] |= UNBLENDED_RAMP;
-                            draw.tile(ramp.tile);
+                            let t = ramp.tile;
+                            let covers_shape = t.rect.origin.x <= orig_rect.origin.x + 1e-3
+                                && t.rect.origin.y <= orig_rect.origin.y + 1e-3
+                                && t.rect.max_x() >= orig_rect.max_x() - 1e-3
+                                && t.rect.max_y() >= orig_rect.max_y() - 1e-3
+                                && (t.period[0] == 0.0 || t.period[0] >= t.rect.size.width - 1e-3)
+                                && (t.period[1] == 0.0 || t.period[1] >= t.rect.size.height - 1e-3);
+                            if !covers_shape {
+                                draw.tile(t);
+                            }
                             draw.texels = [0.0, ramp.row as f32, RAMP_WIDTH as f32, 1.0];
                             scene.push(draw, props.effect, 2, scissor);
                         }
@@ -518,6 +871,7 @@ impl Prepared {
                             draw.tile(tile);
                             draw.texels = placed.rect.map(|p| p as f32);
                             draw.sample_rect = draw.texels;
+                            draw.colors[0] = [1.0, 1.0, 1.0, 1.0];
                             let texture = scene.bind_texture(&placed.view);
                             scene.push(draw, props.effect, texture, scissor);
                         }
@@ -567,6 +921,7 @@ impl Prepared {
                     }
                     draw.bounds = rect(item.bounds);
                     draw.shape = rect(image.dst);
+                    draw.colors[0] = [1.0, 1.0, 1.0, inline_alpha];
                     draw.texels = placed.rect.map(|p| p as f32);
                     if is_video {
                         // Video textures may be rendered at target_size rather than intrinsic
@@ -607,7 +962,11 @@ impl Prepared {
                         draw.shape = draw.bounds;
                         draw.texels = [x, y, w, h];
                         draw.sample_rect = draw.texels;
-                        draw.colors[0] = srgb(run.color);
+                        draw.colors[0] = if resource.coverage {
+                            srgb(run.color)
+                        } else {
+                            [1.0, 1.0, 1.0, 1.0]
+                        };
                         let texture = scene.bind_texture(&placed.view);
                         scene.push(draw, props.effect, texture, scissor);
                     }
@@ -632,7 +991,11 @@ impl Prepared {
                 clip: effect.clip,
                 ..Default::default()
             };
-            let composite = (index != 0 && needs_isolation(effect) && effect.clip != stop).then(|| {
+            let composite = (index != 0
+                && inlined_opacity[index].is_none()
+                && needs_isolation(effect)
+                && effect.clip != stop)
+                .then(|| {
                 scene.push_mask(
                     RoundedRect::new(viewport_rect, Default::default()),
                     basic,
@@ -705,14 +1068,37 @@ impl Prepared {
     }
 
     fn push(&mut self, instance: Instance, effect: EffectId, texture: usize, scissor: [u32; 4]) {
-        let unclipped = instance.flags[1] == instance.clip_stop[0];
         let world = self.matrices[instance.flags[0] as usize];
-        let affine = unclipped && is_affine_2d(world);
+        let bounds = if !self.no_early_clip[effect.0 as usize] {
+            let Some(bounds) = instance_pixel_bounds(instance.bounds, world, self.scale, scissor)
+            else {
+                return;
+            };
+            bounds
+        } else {
+            scissor
+        };
+        let unclipped = instance.flags[1] == instance.clip_stop[0];
+        let rclip = !unclipped && instance.clip_stop[1] != 0;
+        let is_aff = is_affine_2d(world);
+        let affine = unclipped && is_aff;
+        let rclip_affine = rclip && is_aff;
         let pipeline = match instance.flags[2] {
             0 if affine => PipelineKind::SolidFast,
+            0 if rclip_affine => PipelineKind::SolidRClipFast,
             0 => PipelineKind::Solid,
             1 if affine && is_uniform_solid_border(&instance) => PipelineKind::BorderFast,
+            1 if rclip_affine && is_uniform_solid_border(&instance) => {
+                PipelineKind::BorderRClipFast
+            }
             2 if affine => PipelineKind::ShadowFast,
+            2 if rclip_affine => PipelineKind::ShadowRClipFast,
+            3 if affine && instance.period[2] == 0.0 && (instance.flags[3] & 3) != 2 => {
+                PipelineKind::GradientFast
+            }
+            3 if rclip_affine && instance.period[2] == 0.0 && (instance.flags[3] & 3) != 2 => {
+                PipelineKind::GradientRClipFast
+            }
             4 if affine
                 && (instance.flags[3] & 1) != 0
                 && (instance.flags[3] & 2) == 0
@@ -722,11 +1108,30 @@ impl Prepared {
             {
                 PipelineKind::ImageFast
             }
+            4 if rclip_affine
+                && (instance.flags[3] & 1) != 0
+                && (instance.flags[3] & 2) == 0
+                && instance.period[2] == 0.0
+                && instance.shape[2] > 0.0
+                && instance.shape[3] > 0.0 =>
+            {
+                PipelineKind::ImageRClipFast
+            }
             4 => PipelineKind::Image,
             5 if affine && instance.shape[2] > 0.0 && instance.shape[3] > 0.0 => {
                 PipelineKind::TextFast
             }
+            5 if rclip_affine && instance.shape[2] > 0.0 && instance.shape[3] > 0.0 => {
+                PipelineKind::TextRClipFast
+            }
             5 => PipelineKind::Text,
+            6 if affine
+                && (instance.flags[3] & 1) != 0
+                && instance.shape[2] > 0.0
+                && instance.shape[3] > 0.0 =>
+            {
+                PipelineKind::PathFast
+            }
             _ => PipelineKind::Complex,
         };
         let index = self.instances.len() as u32;
@@ -738,12 +1143,14 @@ impl Prepared {
             && last.pipeline == pipeline
         {
             last.indices.end += 1;
+            last.bounds = union_rect(last.bounds, bounds);
         } else {
             self.batches.push(Batch {
                 indices: index..index + 1,
                 effect,
                 texture,
                 scissor,
+                bounds,
                 pipeline,
             });
         }
@@ -783,10 +1190,29 @@ fn inflate(rect: Rect, padding: f32) -> Rect {
     )
 }
 
-fn pixel_aligned(world: Matrix, scale: f32) -> bool {
+fn is_pure_translation(world: Matrix) -> bool {
     world[0] == [1.0, 0.0, 0.0, 0.0]
         && world[1] == [0.0, 1.0, 0.0, 0.0]
         && world[3][3] == 1.0
+}
+
+fn snap_clip_rect(rect: Rect, world: Matrix, scale: f32) -> Rect {
+    if !is_pure_translation(world) {
+        return rect;
+    }
+    let s = f64::from(scale);
+    let tx = f64::from(world[3][0]);
+    let ty = f64::from(world[3][1]);
+    let snap = |v: f32, t: f64| ((((f64::from(v) + t) * s + 0.5).floor() / s) - t) as f32;
+    let x0 = snap(rect.origin.x, tx);
+    let y0 = snap(rect.origin.y, ty);
+    let x1 = snap(rect.max_x(), tx);
+    let y1 = snap(rect.max_y(), ty);
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn pixel_aligned(world: Matrix, scale: f32) -> bool {
+    is_pure_translation(world)
         && (world[3][0] * scale).fract() == 0.0
         && (world[3][1] * scale).fract() == 0.0
 }
@@ -812,7 +1238,13 @@ fn snap_shape(shape: RoundedRect, world: Matrix, scale: f32) -> RoundedRect {
     RoundedRect::new(rect, shape.radii)
 }
 
-fn scissor_rect(current: [u32; 4], rect: Rect, world: Matrix, scale: f32) -> [u32; 4] {
+fn scissor_rect_axes(
+    current: [u32; 4],
+    rect: Rect,
+    world: Matrix,
+    scale: f32,
+    axes: [bool; 2],
+) -> [u32; 4] {
     if world[0][1] != 0.0
         || world[1][0] != 0.0
         || world[0][3] != 0.0
@@ -821,21 +1253,37 @@ fn scissor_rect(current: [u32; 4], rect: Rect, world: Matrix, scale: f32) -> [u3
     {
         return current;
     }
-    let [x, y, _, w] = world[3];
-    let a = [
-        (rect.origin.x * world[0][0] + x) * scale / w,
-        (rect.origin.y * world[1][1] + y) * scale / w,
-    ];
-    let b = [
-        (rect.max_x() * world[0][0] + x) * scale / w,
-        (rect.max_y() * world[1][1] + y) * scale / w,
-    ];
+    let [tx, ty, _, w] = world[3];
+    let s = f64::from(scale);
+    let wf = f64::from(w);
     let [x, y, width, height] = current;
-    let x0 = (a[0].min(b[0]).floor() as u32).clamp(x, x + width);
-    let x1 = (a[0].max(b[0]).ceil() as u32).clamp(x, x + width);
-    let y0 = (a[1].min(b[1]).floor() as u32).clamp(y, y + height);
-    let y1 = (a[1].max(b[1]).ceil() as u32).clamp(y, y + height);
-    [x0, y0, x1 - x0, y1 - y0]
+    let min_x = f64::from(x);
+    let max_x = f64::from(x.saturating_add(width));
+    let min_y = f64::from(y);
+    let max_y = f64::from(y.saturating_add(height));
+    let (x0, x1) = if axes[0] {
+        let a = (f64::from(rect.origin.x) * f64::from(world[0][0]) + f64::from(tx)) * s / wf;
+        let b = (f64::from(rect.max_x()) * f64::from(world[0][0]) + f64::from(tx)) * s / wf;
+        let lo = snap_near_int(a.min(b)).floor().clamp(min_x, max_x) as u32;
+        let hi = snap_near_int(a.max(b)).ceil().clamp(min_x, max_x) as u32;
+        (lo, hi)
+    } else {
+        (x, x.saturating_add(width))
+    };
+    let (y0, y1) = if axes[1] {
+        let a = (f64::from(rect.origin.y) * f64::from(world[1][1]) + f64::from(ty)) * s / wf;
+        let b = (f64::from(rect.max_y()) * f64::from(world[1][1]) + f64::from(ty)) * s / wf;
+        let lo = snap_near_int(a.min(b)).floor().clamp(min_y, max_y) as u32;
+        let hi = snap_near_int(a.max(b)).ceil().clamp(min_y, max_y) as u32;
+        (lo, hi)
+    } else {
+        (y, y.saturating_add(height))
+    };
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+fn scissor_rect(current: [u32; 4], rect: Rect, world: Matrix, scale: f32) -> [u32; 4] {
+    scissor_rect_axes(current, rect, world, scale, [true, true])
 }
 
 /// The colours of the outer and inner halves of the side at `index`, in
@@ -936,21 +1384,42 @@ struct Ramps {
 }
 
 impl Ramps {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         list: &[oxreact_paint::DisplayItem],
         placeholder: &wgpu::TextureView,
+        matrices: &[Matrix],
+        scissor: &[[u32; 4]],
+        effect_invisible: &[bool],
+        effect_no_early_clip: &[bool],
+        scale: f32,
     ) -> Result<Self, Error> {
         let mut rows = HashMap::new();
         let mut data = Vec::new();
         for (index, item) in list.iter().enumerate() {
+            let eff = item.properties.effect.0 as usize;
+            if effect_invisible[eff] {
+                continue;
+            }
             let Primitive::BackgroundImage { layer, origin, .. } = &item.primitive else {
                 continue;
             };
             let BackgroundImage::Gradient(value) = &layer.image else {
                 continue;
             };
+            if !effect_no_early_clip[eff]
+                && instance_pixel_bounds(
+                    rect(item.bounds),
+                    matrices[item.properties.transform.0 as usize],
+                    scale,
+                    scissor[item.properties.clip.0 as usize],
+                )
+                .is_none()
+            {
+                continue;
+            }
             let Some(tile) = tile(layer, *origin, None) else {
                 continue;
             };
@@ -996,5 +1465,73 @@ impl Ramps {
             rows,
             view: texture.create_view(&Default::default()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity_matrix() -> Matrix {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    }
+
+    #[test]
+    fn exact_integer_scissor_handles_1_25x_f32_rounding() {
+        let scale = 1.25f32;
+        let world = identity_matrix();
+        for ox in 0..100 {
+            for w in 1..100 {
+                let x0 = (ox as f32) / scale;
+                let x1 = ((ox + w) as f32) / scale;
+                let r = Rect::new(x0, 0.0, x1 - x0, 80.0 / scale);
+                assert!(
+                    exact_integer_scissor_axes(r, world, scale, [true, true]),
+                    "expected snapped rect ox={ox} w={w} ({x0}..{}) to be exact at 1.25x",
+                    r.max_x()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scissor_rect_axes_clips_single_axis_and_snaps_near_int() {
+        let world = identity_matrix();
+        let current = [10, 20, 300, 200];
+        let x_only = Rect::new(50.0, 100.0, 120.0, 10.0);
+        assert_eq!(
+            scissor_rect_axes(current, x_only, world, 1.0, [true, false]),
+            [50, 20, 120, 200]
+        );
+        let y_only = Rect::new(100.0, 40.0, 10.0, 90.0);
+        assert_eq!(
+            scissor_rect_axes(current, y_only, world, 1.0, [false, true]),
+            [10, 40, 300, 90]
+        );
+        let near_int = Rect::new(16.999_999, 20.0, 100.000_002, 50.0);
+        assert_eq!(
+            scissor_rect_axes([0, 0, 500, 500], near_int, world, 1.0, [true, true]),
+            [17, 20, 100, 50]
+        );
+    }
+
+    #[test]
+    fn snap_clip_rect_aligns_fractional_scroll_at_1_25x() {
+        let scale = 1.25f32;
+        let r = Rect::new(0.0, 540.0, 1536.0, 300.0);
+        for scroll_top in [1, 2, 3, 333, 334, 335] {
+            let mut world = identity_matrix();
+            world[3][1] = -(scroll_top as f32);
+            let snapped = snap_clip_rect(r, world, scale);
+            assert!(
+                exact_integer_scissor_axes(snapped, world, scale, [true, true]),
+                "expected snapped clip for scroll_top={scroll_top} ({snapped:?}) to be exact at 1.25x"
+            );
+        }
     }
 }
