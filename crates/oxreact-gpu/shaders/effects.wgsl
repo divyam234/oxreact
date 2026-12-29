@@ -156,13 +156,28 @@ fn draw(@builtin(position) position: vec4f) -> @location(0) vec4f {
         let uv = position.xy / max(params.values.xy, vec2f(1.0));
         return textureSampleLevel(source, linear_sampler, uv, 0.0);
     }
+    if params.options.x == 0u {
+        let origin = vec2i(i32(round(params.values.y)), i32(round(params.values.z)));
+        let sdim = vec2i(textureDimensions(source));
+        let sq = clamp(p - origin, vec2i(0), max(sdim - vec2i(1), vec2i(0)));
+        var amount = clamp(params.values.x, 0.0, 1.0);
+        if params.options.w != 0u {
+            let mdim = vec2i(textureDimensions(mask));
+            let mq = clamp(p - origin, vec2i(0), max(mdim - vec2i(1), vec2i(0)));
+            amount *= textureLoad(mask, mq, 0).a;
+        }
+        return textureLoad(source, sq, 0) * amount;
+    }
     if params.options.x == 5u {
         let origin = vec2i(i32(round(params.values.y)), i32(round(params.values.z)));
+        let mask_origin = vec2i(i32(round(params.color.x)), i32(round(params.color.y)));
         let dim = vec2i(textureDimensions(source));
+        let mdim = vec2i(textureDimensions(mask));
         let q = clamp(p - origin, vec2i(0), max(dim - vec2i(1), vec2i(0)));
+        let mq = clamp(p - mask_origin, vec2i(0), max(mdim - vec2i(1), vec2i(0)));
         let s = textureLoad(source, q, 0);
         let b = textureLoad(backdrop, q, 0);
-        let amount = textureLoad(mask, p, 0).a * opacity(p);
+        let amount = textureLoad(mask, mq, 0).a * clamp(params.values.x, 0.0, 1.0);
         return mix(b, s, amount);
     }
     if params.options.x == 9u {

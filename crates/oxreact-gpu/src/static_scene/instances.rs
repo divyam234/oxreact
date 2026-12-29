@@ -145,12 +145,27 @@ pub(super) struct Clip {
     flags: [u32; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PipelineKind {
+    Solid,
+    Image,
+    Text,
+    Complex,
+}
+
 #[derive(Debug)]
 pub(super) struct Batch {
     pub indices: Range<u32>,
     pub effect: EffectId,
     pub texture: usize,
     pub scissor: [u32; 4],
+    pub pipeline: PipelineKind,
+}
+
+fn needs_isolation(effect: &oxreact_paint::EffectNode) -> bool {
+    effect.opacity < 1.0
+        || !effect.filters.is_empty()
+        || effect.blend != oxreact_types::fragment::BlendMode::Normal
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -283,6 +298,15 @@ impl Prepared {
         };
         let prefix = frame.frame.resource_updates;
         let full = [0, 0, viewport.device[0], viewport.device[1]];
+        let isolated_clip: Vec<ClipId> = (0..props.effects.len())
+            .map(|i| {
+                let mut cur = EffectId(i as u32);
+                while cur != EffectId(0) && !needs_isolation(&props.effects[cur.0 as usize]) {
+                    cur = props.effects[cur.0 as usize].parent;
+                }
+                props.effects[cur.0 as usize].clip
+            })
+            .collect();
         let order = depth::paint_order(list, props, &scene.matrices, warned_3d);
         let scrolls = &props.scrolls;
         for index in order {
@@ -291,7 +315,7 @@ impl Prepared {
             let stop = clip_stop(
                 &props.clips,
                 props_ref.clip,
-                props.effects[props_ref.effect.0 as usize].clip,
+                isolated_clip[props_ref.effect.0 as usize],
             );
             let scissor = if stop == ClipId(0) {
                 scissor[props_ref.clip.0 as usize]
@@ -552,13 +576,13 @@ impl Prepared {
         }
         let viewport_rect = Rect::new(0.0, 0.0, full[2] as f32 / scale, full[3] as f32 / scale);
         for (index, effect) in props.effects.iter().enumerate() {
-            let ancestor = props.effects[effect.parent.0 as usize].clip;
+            let ancestor = isolated_clip[effect.parent.0 as usize];
             let stop = clip_stop(&props.clips, effect.clip, ancestor);
             let basic = PropertyRefs {
                 clip: effect.clip,
                 ..Default::default()
             };
-            let composite = (index != 0 && effect.clip != stop).then(|| {
+            let composite = (index != 0 && needs_isolation(effect) && effect.clip != stop).then(|| {
                 scene.push_mask(
                     RoundedRect::new(viewport_rect, Default::default()),
                     basic,
@@ -631,12 +655,19 @@ impl Prepared {
     }
 
     fn push(&mut self, instance: Instance, effect: EffectId, texture: usize, scissor: [u32; 4]) {
+        let pipeline = match instance.flags[2] {
+            0 => PipelineKind::Solid,
+            4 => PipelineKind::Image,
+            5 => PipelineKind::Text,
+            _ => PipelineKind::Complex,
+        };
         let index = self.instances.len() as u32;
         self.instances.push(instance);
         if let Some(last) = self.batches.last_mut()
             && last.effect == effect
             && last.texture == texture
             && last.scissor == scissor
+            && last.pipeline == pipeline
         {
             last.indices.end += 1;
         } else {
@@ -645,6 +676,7 @@ impl Prepared {
                 effect,
                 texture,
                 scissor,
+                pipeline,
             });
         }
     }

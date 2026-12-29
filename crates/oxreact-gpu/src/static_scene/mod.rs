@@ -36,7 +36,7 @@ use wgpu::util::DeviceExt;
 
 use self::{
     effects::{Effects, Params},
-    instances::{Batch, Masks, Prepared, RasterTransform},
+    instances::{Batch, Masks, PipelineKind, Prepared, RasterTransform},
     paths::Paths,
     resources::Resources,
     tiles::{PixelRect, TEXTURE_BUDGET, TileCache, Update, intersection},
@@ -68,6 +68,7 @@ pub struct StaticRenderer {
     overdraw: Option<overdraw::Overdraw>,
     atlas_view: Option<atlas::AtlasView>,
     in_flight: Option<wgpu::SubmissionIndex>,
+    cached_paths: Option<paths::CachedPaths>,
 }
 
 struct CachedDragImage {
@@ -199,6 +200,7 @@ impl StaticRenderer {
             overdraw: None,
             atlas_view: None,
             in_flight: None,
+            cached_paths: None,
         }
     }
 
@@ -244,6 +246,7 @@ impl StaticRenderer {
     /// Drop the window's Vello renderer and its buffers. The next vector path
     /// or canvas draw builds a new one; resource bitmaps are untouched.
     pub fn release_vello(&mut self) {
+        self.cached_paths = None;
         self.canvas.release_vello();
     }
 
@@ -765,6 +768,15 @@ impl StaticRenderer {
         &mut self,
         registry: std::sync::Arc<oxreact_video::VideoSurfaceRegistry>,
     ) {
+        #[cfg(target_os = "linux")]
+        {
+            let enable_dmabuf = self
+                .device
+                .features()
+                .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+                && std::env::var("OXREACT_VIDEO_NO_DMABUF").as_deref() != Ok("1");
+            registry.set_dmabuf_enabled(enable_dmabuf);
+        }
         self.resources.set_video_registry(registry);
     }
 
@@ -932,6 +944,7 @@ impl StaticRenderer {
             &frame.frame,
             scale,
             &matrices,
+            &mut self.cached_paths,
         )?;
         if let Some(t) = t_paths {
             eprintln!(
@@ -1109,7 +1122,10 @@ pub(super) fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 struct Raster {
     layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    solid: wgpu::RenderPipeline,
+    image: wgpu::RenderPipeline,
+    text: wgpu::RenderPipeline,
+    complex: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
 }
 
@@ -1125,6 +1141,47 @@ impl Raster {
                 )
                 .into(),
             ),
+        })
+    }
+
+    fn make_pipeline(
+        device: &wgpu::Device,
+        pipeline_layout: &wgpu::PipelineLayout,
+        label: &str,
+        wgsl: &str,
+        fragment_entry: &str,
+    ) -> wgpu::RenderPipeline {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(fragment_entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_FORMAT,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         })
     }
 
@@ -1169,35 +1226,44 @@ impl Raster {
             bind_group_layouts: &[Some(&layout), Some(&texture_layout)],
             immediate_size: 0,
         });
-        let shader = Self::shader(device);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("oxreact static primitive pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("draw"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SCENE_FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let solid = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static solid pipeline",
+            include_str!("../../shaders/static_solid.wgsl"),
+            "draw_solid",
+        );
+        let image = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static image pipeline",
+            include_str!("../../shaders/static_image.wgsl"),
+            "draw_image",
+        );
+        let text_wgsl = format!(
+            "{}\n{}",
+            crate::TEXT_COVERAGE_WGSL,
+            include_str!("../../shaders/static_text.wgsl")
+        );
+        let text = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static text pipeline",
+            &text_wgsl,
+            "draw_text",
+        );
+        let complex_wgsl = format!(
+            "{}\n{}",
+            crate::TEXT_COVERAGE_WGSL,
+            include_str!("../../shaders/static.wgsl")
+        );
+        let complex = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static complex pipeline",
+            &complex_wgsl,
+            "draw",
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("oxreact atlas sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1207,7 +1273,10 @@ impl Raster {
         Self {
             layout,
             texture_layout,
-            pipeline,
+            solid,
+            image,
+            text,
+            complex,
             sampler,
         }
     }
@@ -1310,7 +1379,17 @@ impl Raster {
             })
             .collect();
         Ok(BoundRaster {
-            pipeline: &self.pipeline,
+            solid: &self.solid,
+            image: &self.image,
+            text: &self.text,
+            complex: &self.complex,
+            layout: &self.layout,
+            transforms: matrices,
+            clips,
+            instances,
+            path_view: data.textures[1].clone(),
+            sampler: &self.sampler,
+            scale,
             bindings,
             textures,
             stride: stride as u32,
@@ -1319,15 +1398,108 @@ impl Raster {
 }
 
 struct BoundRaster<'a> {
-    pipeline: &'a wgpu::RenderPipeline,
+    solid: &'a wgpu::RenderPipeline,
+    image: &'a wgpu::RenderPipeline,
+    text: &'a wgpu::RenderPipeline,
+    complex: &'a wgpu::RenderPipeline,
+    layout: &'a wgpu::BindGroupLayout,
+    transforms: wgpu::Buffer,
+    clips: wgpu::Buffer,
+    instances: wgpu::Buffer,
+    path_view: wgpu::TextureView,
+    sampler: &'a wgpu::Sampler,
+    scale: f32,
     bindings: wgpu::BindGroup,
     textures: Vec<wgpu::BindGroup>,
     stride: u32,
 }
 
 impl BoundRaster<'_> {
+    fn pipeline_for(&self, kind: PipelineKind) -> &wgpu::RenderPipeline {
+        match kind {
+            PipelineKind::Solid => self.solid,
+            PipelineKind::Image => self.image,
+            PipelineKind::Text => self.text,
+            PipelineKind::Complex => self.complex,
+        }
+    }
+
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, batches: &[Batch], area: PixelRect, view: u32) {
-        self.draw_with(self.pipeline, pass, batches, area, view);
+        pass.set_bind_group(0, &self.bindings, &[view * self.stride]);
+        self.draw_batches(pass, batches, area);
+    }
+
+    fn draw_in_rect(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>,
+        batches: &[Batch],
+        area: PixelRect,
+    ) {
+        let [x, y, width, height] = area;
+        let uniform = [
+            width as f32 / self.scale,
+            height as f32 / self.scale,
+            self.scale,
+            0.0,
+            x as f32,
+            y as f32,
+            0.0,
+            0.0,
+        ];
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("oxreact cropped viewport"),
+            contents: bytemuck::bytes_of(&uniform),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("oxreact cropped draw state"),
+            layout: self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.transforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.clips.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.instances.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.path_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(self.sampler),
+                },
+            ],
+        });
+        pass.set_bind_group(0, &bindings, &[0]);
+        self.draw_batches(pass, batches, area);
+    }
+
+    fn draw_batches(&self, pass: &mut wgpu::RenderPass<'_>, batches: &[Batch], area: PixelRect) {
+        let mut active: Option<PipelineKind> = None;
+        for batch in batches {
+            let Some([x, y, w, h]) = intersection(batch.scissor, area) else {
+                continue;
+            };
+            if active != Some(batch.pipeline) {
+                pass.set_pipeline(self.pipeline_for(batch.pipeline));
+                active = Some(batch.pipeline);
+            }
+            pass.set_scissor_rect(x - area[0], y - area[1], w, h);
+            pass.set_bind_group(1, &self.textures[batch.texture], &[]);
+            pass.draw(0..4, batch.indices.clone());
+        }
     }
 
     fn draw_with(
@@ -1415,9 +1587,28 @@ impl Passes<'_> {
                 effect: EffectId(0),
                 texture: 0,
                 scissor,
+                pipeline: PipelineKind::Solid,
             }],
             [0, 0, w, h],
             0,
+        );
+        mask
+    }
+
+    /// Rasterize mask instance `index` tightly into an `[area[2], area[3]]` target.
+    fn mask_cropped(&mut self, index: u32, area: PixelRect) -> Target {
+        let mask = Target::new(self.device, [area[2], area[3]]);
+        self.raster.draw_in_rect(
+            self.device,
+            &mut mask.pass(self.encoder, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+            &[Batch {
+                indices: index..index + 1,
+                effect: EffectId(0),
+                texture: 0,
+                scissor: area,
+                pipeline: PipelineKind::Solid,
+            }],
+            area,
         );
         mask
     }
@@ -1514,13 +1705,13 @@ impl Passes<'_> {
                             true,
                         )
                         .apply(&effect.backdrop);
-                    let mask = self.mask(index, area);
+                    let mask = self.mask_cropped(index, area);
                     self.effects.draw_replace_in(
                         self.device,
                         self.encoder,
                         parent,
                         [&filtered.view, &original.view, &mask.view],
-                        Params::backdrop_at(effect.opacity, [crop[0], crop[1]]),
+                        Params::backdrop_at(effect.opacity, [crop[0], crop[1]], [area[0], area[1]]),
                         area,
                     );
                 }
@@ -1528,6 +1719,35 @@ impl Passes<'_> {
         }
         if will_fast_path {
             self.group(id, parent, batches);
+            return;
+        }
+        if effect.filters.is_empty()
+            && effect.blend == BlendMode::Normal
+            && batches.iter().all(|b| b.effect == id)
+        {
+            let area = self.painted_area(id, batches);
+            if area[2] == 0 || area[3] == 0 {
+                return;
+            }
+            let group = Target::new(self.device, [area[2], area[3]]);
+            self.raster.draw_in_rect(
+                self.device,
+                &mut group.pass(self.encoder, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+                batches,
+                area,
+            );
+            let mask = masks.composite.map(|index| self.mask_cropped(index, area));
+            let mask_view = mask.as_ref().map_or(&group.view, |mask| &mask.view);
+            self.effects.draw_in(
+                self.device,
+                self.encoder,
+                parent,
+                [&group.view, &group.view, mask_view],
+                Params::opacity_at(effect.opacity, [area[0], area[1]])
+                    .with_mask(mask.is_some()),
+                true,
+                Some(area),
+            );
             return;
         }
         let group = Target::new(self.device, self.size);

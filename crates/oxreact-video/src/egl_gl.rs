@@ -1,24 +1,33 @@
 // SPDX-License-Identifier: MIT
-//! Linux Tier 1 headless EGL/GLES + double-buffered async PBO rendering target
-//! for `libmpv` (`MPV_RENDER_API_TYPE_OPENGL`).
+//! Linux Tier 1 headless EGL/GLES 3.0 rendering target for `libmpv`
+//! (`MPV_RENDER_API_TYPE_OPENGL`).
 //!
-//! `libmpv` runs hardware decode (VA-API), scaling, HDR tone-mapping, and
-//! `libass` subtitle compositing on the GPU into an offscreen FBO. Frames are
-//! transferred via double-buffered `GL_PIXEL_PACK_BUFFER` PBOs so `glReadPixels`
-//! never stalls the GPU pipeline. Falls back cleanly (`Err`) to Tier 2 SW when
-//! EGL/GLES or a DRM render node is unavailable.
+//! `libmpv` runs hardware decode (VA-API via `MPV_RENDER_PARAM_DRM_DISPLAY_V2`),
+//! scaling, HDR tone-mapping, and `libass` subtitle compositing on the GPU into
+//! ping-pong offscreen FBOs.
+//!
+//! When Vulkan DMA-BUF import is active (`EGL_MESA_image_dma_buf_export`), each
+//! FBO's `EGLImageKHR` is exported once as a DMA-BUF fd and imported directly
+//! as a `wgpu` Vulkan texture — **zero `glReadPixels`, zero CPU pixel copy**.
+//! When DMA-BUF is disabled or unavailable, falls back cleanly to double-buffered
+//! async `GL_PIXEL_PACK_BUFFER` PBO readback (`mpv-egl-pbo`).
 
 #![cfg(target_os = "linux")]
 #![allow(unsafe_code, non_camel_case_types, dead_code)]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::ptr;
+use std::sync::Arc;
 
 use libloading::Library;
+
+use crate::types::VideoDmabuf;
 
 const EGL_NO_DISPLAY: *mut c_void = ptr::null_mut();
 const EGL_NO_CONTEXT: *mut c_void = ptr::null_mut();
 const EGL_NO_SURFACE: *mut c_void = ptr::null_mut();
+const EGL_NO_IMAGE_KHR: *mut c_void = ptr::null_mut();
 const EGL_NONE: c_int = 0x3038;
 const EGL_RENDERABLE_TYPE: c_int = 0x3040;
 const EGL_OPENGL_ES3_BIT: c_int = 0x0040;
@@ -32,6 +41,11 @@ const EGL_OPENGL_ES_API: c_uint = 0x30A0;
 const EGL_PLATFORM_GBM_KHR: c_uint = 0x31D7;
 const EGL_PLATFORM_SURFACELESS_MESA: c_uint = 0x31DD;
 const EGL_EXTENSIONS: c_int = 0x3055;
+const EGL_GL_TEXTURE_2D_KHR: c_uint = 0x30B1;
+
+// Little-endian DRM fourccs matching GL_RGBA8 / VkFormat::R8G8B8A8_UNORM.
+const DRM_FORMAT_ABGR8888: c_int = 0x3432_4241;
+const DRM_FORMAT_XBGR8888: c_int = 0x3432_4258;
 
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
 const GL_RGBA: c_uint = 0x1908;
@@ -52,7 +66,16 @@ type EGLDisplay = *mut c_void;
 type EGLConfig = *mut c_void;
 type EGLContext = *mut c_void;
 type EGLSurface = *mut c_void;
+type EGLImageKHR = *mut c_void;
 type gbm_device = c_void;
+
+type EglCreateImageKhrFn =
+    unsafe extern "C" fn(EGLDisplay, EGLContext, c_uint, *mut c_void, *const c_int) -> EGLImageKHR;
+type EglDestroyImageKhrFn = unsafe extern "C" fn(EGLDisplay, EGLImageKHR) -> c_uint;
+type EglExportDmabufQueryFn =
+    unsafe extern "C" fn(EGLDisplay, EGLImageKHR, *mut c_int, *mut c_int, *mut u64) -> c_uint;
+type EglExportDmabufFn =
+    unsafe extern "C" fn(EGLDisplay, EGLImageKHR, *mut c_int, *mut c_int, *mut c_int) -> c_uint;
 
 pub struct EglGlContext {
     _gbm_lib: Option<Library>,
@@ -63,8 +86,13 @@ pub struct EglGlContext {
     gbm_device_destroy: Option<unsafe extern "C" fn(*mut gbm_device)>,
     display: EGLDisplay,
     context: EGLContext,
-    fbo: c_uint,
-    tex: c_uint,
+    fbos: [c_uint; 2],
+    texs: [c_uint; 2],
+    egl_images: [EGLImageKHR; 2],
+    dmabufs: [Option<VideoDmabuf>; 2],
+    slot_idx: usize,
+    next_surface_id: u64,
+    dmabuf_capable: bool,
     pbos: [c_uint; 2],
     pbo_filled: [bool; 2],
     pbo_idx: usize,
@@ -74,6 +102,10 @@ pub struct EglGlContext {
     egl_destroy_context: unsafe extern "C" fn(EGLDisplay, EGLContext) -> c_uint,
     egl_make_current:
         unsafe extern "C" fn(EGLDisplay, EGLSurface, EGLSurface, EGLContext) -> c_uint,
+    egl_create_image_khr: Option<EglCreateImageKhrFn>,
+    egl_destroy_image_khr: Option<EglDestroyImageKhrFn>,
+    egl_export_dmabuf_query: Option<EglExportDmabufQueryFn>,
+    egl_export_dmabuf: Option<EglExportDmabufFn>,
     gl_gen_textures: unsafe extern "C" fn(c_int, *mut c_uint),
     gl_delete_textures: unsafe extern "C" fn(c_int, *const c_uint),
     gl_bind_texture: unsafe extern "C" fn(c_uint, c_uint),
@@ -93,6 +125,7 @@ pub struct EglGlContext {
     gl_read_pixels: unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_uint, c_uint, *mut c_void),
     gl_map_buffer_range: unsafe extern "C" fn(c_uint, isize, isize, c_uint) -> *mut c_void,
     gl_unmap_buffer: unsafe extern "C" fn(c_uint) -> u8,
+    gl_finish: unsafe extern "C" fn(),
 }
 
 // Created, used, and destroyed strictly on the single dedicated mpv video thread.
@@ -276,6 +309,34 @@ impl EglGlContext {
             return Err("eglMakeCurrent(surfaceless) failed".into());
         }
 
+        let opt_proc = |name: &[u8]| -> *mut c_void {
+            unsafe { egl_get_proc_address(name.as_ptr().cast()) }
+        };
+        let egl_create_image_khr: Option<EglCreateImageKhrFn> = {
+            let p = opt_proc(b"eglCreateImageKHR\0");
+            (!p.is_null()).then(|| unsafe { std::mem::transmute(p) })
+        };
+        let egl_destroy_image_khr: Option<EglDestroyImageKhrFn> = {
+            let p = opt_proc(b"eglDestroyImageKHR\0");
+            (!p.is_null()).then(|| unsafe { std::mem::transmute(p) })
+        };
+        let egl_export_dmabuf_query: Option<EglExportDmabufQueryFn> = {
+            let p = opt_proc(b"eglExportDMABUFImageQueryMESA\0");
+            (!p.is_null()).then(|| unsafe { std::mem::transmute(p) })
+        };
+        let egl_export_dmabuf: Option<EglExportDmabufFn> = {
+            let p = opt_proc(b"eglExportDMABUFImageMESA\0");
+            (!p.is_null()).then(|| unsafe { std::mem::transmute(p) })
+        };
+        let dmabuf_capable = drm_fd >= 0
+            && exts.contains("EGL_KHR_image_base")
+            && exts.contains("EGL_KHR_gl_texture_2D_image")
+            && exts.contains("EGL_MESA_image_dma_buf_export")
+            && egl_create_image_khr.is_some()
+            && egl_destroy_image_khr.is_some()
+            && egl_export_dmabuf_query.is_some()
+            && egl_export_dmabuf.is_some();
+
         let gl_gen_textures = load!(gl_lib, b"glGenTextures\0");
         let gl_delete_textures = load!(gl_lib, b"glDeleteTextures\0");
         let gl_bind_texture = load!(gl_lib, b"glBindTexture\0");
@@ -294,6 +355,7 @@ impl EglGlContext {
         let gl_read_pixels = load!(gl_lib, b"glReadPixels\0");
         let gl_map_buffer_range = load!(gl_lib, b"glMapBufferRange\0");
         let gl_unmap_buffer = load!(gl_lib, b"glUnmapBuffer\0");
+        let gl_finish = load!(gl_lib, b"glFinish\0");
 
         Ok(Self {
             _gbm_lib: gbm_lib,
@@ -304,8 +366,13 @@ impl EglGlContext {
             gbm_device_destroy,
             display,
             context,
-            fbo: 0,
-            tex: 0,
+            fbos: [0, 0],
+            texs: [0, 0],
+            egl_images: [EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR],
+            dmabufs: [None, None],
+            slot_idx: 0,
+            next_surface_id: 1,
+            dmabuf_capable,
             pbos: [0, 0],
             pbo_filled: [false, false],
             pbo_idx: 0,
@@ -314,6 +381,10 @@ impl EglGlContext {
             egl_terminate,
             egl_destroy_context,
             egl_make_current,
+            egl_create_image_khr,
+            egl_destroy_image_khr,
+            egl_export_dmabuf_query,
+            egl_export_dmabuf,
             gl_gen_textures,
             gl_delete_textures,
             gl_bind_texture,
@@ -332,7 +403,16 @@ impl EglGlContext {
             gl_read_pixels,
             gl_map_buffer_range,
             gl_unmap_buffer,
+            gl_finish,
         })
+    }
+
+    pub fn drm_fd(&self) -> c_int {
+        self.drm_fd
+    }
+
+    pub fn supports_dmabuf(&self) -> bool {
+        self.dmabuf_capable
     }
 
     pub unsafe extern "C" fn get_proc_address_cb(
@@ -346,64 +426,188 @@ impl EglGlContext {
         unsafe { (this.egl_get_proc_address)(name) }
     }
 
-    pub fn ensure_target(&mut self, size: [u32; 2]) -> Result<c_int, String> {
-        if self.size == size && self.fbo != 0 {
-            return Ok(self.fbo as c_int);
-        }
-        self.destroy_targets();
+    fn alloc_fbos(&mut self, size: [u32; 2], with_pbos: bool) -> Result<(), String> {
         let [w, h] = size;
         let bytes = (w as isize) * (h as isize) * 4;
         unsafe {
-            (self.gl_gen_textures)(1, &mut self.tex);
-            (self.gl_bind_texture)(GL_TEXTURE_2D, self.tex);
-            (self.gl_tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            (self.gl_tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (self.gl_tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA8,
-                w as c_int,
-                h as c_int,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                ptr::null(),
-            );
-            (self.gl_gen_framebuffers)(1, &mut self.fbo);
-            (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
-            (self.gl_framebuffer_texture_2d)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                self.tex,
-                0,
-            );
-            let status = (self.gl_check_framebuffer_status)(GL_FRAMEBUFFER);
-            (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
-            if status != GL_FRAMEBUFFER_COMPLETE {
-                self.destroy_targets();
-                return Err(format!("GL FBO incomplete: 0x{status:x}"));
+            (self.gl_gen_textures)(2, self.texs.as_mut_ptr());
+            (self.gl_gen_framebuffers)(2, self.fbos.as_mut_ptr());
+            for i in 0..2 {
+                (self.gl_bind_texture)(GL_TEXTURE_2D, self.texs[i]);
+                (self.gl_tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                (self.gl_tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                (self.gl_tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA8,
+                    w as c_int,
+                    h as c_int,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ptr::null(),
+                );
+                (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[i]);
+                (self.gl_framebuffer_texture_2d)(
+                    GL_FRAMEBUFFER,
+                    GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D,
+                    self.texs[i],
+                    0,
+                );
+                let status = (self.gl_check_framebuffer_status)(GL_FRAMEBUFFER);
+                (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                if status != GL_FRAMEBUFFER_COMPLETE {
+                    self.destroy_targets();
+                    return Err(format!("GL FBO incomplete: 0x{status:x}"));
+                }
             }
-            (self.gl_gen_buffers)(2, self.pbos.as_mut_ptr());
-            for &pbo in &self.pbos {
-                (self.gl_bind_buffer)(GL_PIXEL_PACK_BUFFER, pbo);
-                (self.gl_buffer_data)(GL_PIXEL_PACK_BUFFER, bytes, ptr::null(), GL_STREAM_READ);
+            if with_pbos {
+                (self.gl_gen_buffers)(2, self.pbos.as_mut_ptr());
+                for &pbo in &self.pbos {
+                    (self.gl_bind_buffer)(GL_PIXEL_PACK_BUFFER, pbo);
+                    (self.gl_buffer_data)(
+                        GL_PIXEL_PACK_BUFFER,
+                        bytes,
+                        ptr::null(),
+                        GL_STREAM_READ,
+                    );
+                }
+                (self.gl_bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
             }
-            (self.gl_bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
         }
         self.size = size;
         self.pbo_filled = [false, false];
         self.pbo_idx = 0;
-        Ok(self.fbo as c_int)
+        self.slot_idx = 0;
+        Ok(())
+    }
+
+    pub fn ensure_target(&mut self, size: [u32; 2]) -> Result<c_int, String> {
+        if self.size != size || self.fbos[0] == 0 {
+            self.destroy_targets();
+            self.alloc_fbos(size, true)?;
+        } else if self.pbos[0] == 0 {
+            let [w, h] = size;
+            let bytes = (w as isize) * (h as isize) * 4;
+            unsafe {
+                (self.gl_gen_buffers)(2, self.pbos.as_mut_ptr());
+                for &pbo in &self.pbos {
+                    (self.gl_bind_buffer)(GL_PIXEL_PACK_BUFFER, pbo);
+                    (self.gl_buffer_data)(
+                        GL_PIXEL_PACK_BUFFER,
+                        bytes,
+                        ptr::null(),
+                        GL_STREAM_READ,
+                    );
+                }
+                (self.gl_bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
+            }
+            self.pbo_filled = [false, false];
+            self.pbo_idx = 0;
+        }
+        Ok(self.fbos[0] as c_int)
+    }
+
+    /// Ensure ping-pong FBOs backed by exported DMA-BUF fds (`ABGR8888`/`XBGR8888`,
+    /// single plane). Returns `(fbo, slot_index)` for the next render.
+    pub fn ensure_target_dmabuf(&mut self, size: [u32; 2]) -> Result<(c_int, usize), String> {
+        if !self.dmabuf_capable {
+            return Err("EGL DMA-BUF export not supported".into());
+        }
+        if self.size != size || self.fbos[0] == 0 {
+            self.destroy_targets();
+            self.alloc_fbos(size, false)?;
+        }
+        if self.dmabufs[0].is_none() || self.dmabufs[1].is_none() {
+            let create_image = self.egl_create_image_khr.unwrap();
+            let export_query = self.egl_export_dmabuf_query.unwrap();
+            let export_dmabuf = self.egl_export_dmabuf.unwrap();
+            let attribs = [EGL_NONE];
+            for i in 0..2 {
+                if self.dmabufs[i].is_some() {
+                    continue;
+                }
+                let img = unsafe {
+                    create_image(
+                        self.display,
+                        self.context,
+                        EGL_GL_TEXTURE_2D_KHR,
+                        self.texs[i] as usize as *mut c_void,
+                        attribs.as_ptr(),
+                    )
+                };
+                if img == EGL_NO_IMAGE_KHR {
+                    self.dmabuf_capable = false;
+                    return Err("eglCreateImageKHR failed".into());
+                }
+                self.egl_images[i] = img;
+                let mut fourcc: c_int = 0;
+                let mut num_planes: c_int = 0;
+                let mut modifier: u64 = 0;
+                if unsafe {
+                    export_query(
+                        self.display,
+                        img,
+                        &mut fourcc,
+                        &mut num_planes,
+                        &mut modifier,
+                    )
+                } == 0
+                {
+                    self.dmabuf_capable = false;
+                    return Err("eglExportDMABUFImageQueryMESA failed".into());
+                }
+                if num_planes != 1
+                    || (fourcc != DRM_FORMAT_ABGR8888 && fourcc != DRM_FORMAT_XBGR8888)
+                {
+                    self.dmabuf_capable = false;
+                    return Err(format!(
+                        "unsupported DMA-BUF format fourcc=0x{fourcc:x} planes={num_planes}"
+                    ));
+                }
+                let mut fd: c_int = -1;
+                let mut stride: c_int = 0;
+                let mut offset: c_int = 0;
+                if unsafe { export_dmabuf(self.display, img, &mut fd, &mut stride, &mut offset) }
+                    == 0
+                    || fd < 0
+                    || stride <= 0
+                    || offset < 0
+                {
+                    if fd >= 0 {
+                        unsafe { libc::close(fd) };
+                    }
+                    self.dmabuf_capable = false;
+                    return Err("eglExportDMABUFImageMESA failed".into());
+                }
+                let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                let surface_id = self.next_surface_id;
+                self.next_surface_id = self.next_surface_id.wrapping_add(1).max(1);
+                self.dmabufs[i] = Some(VideoDmabuf {
+                    surface_id,
+                    fd: Arc::new(owned_fd),
+                    modifier,
+                    stride: stride as u64,
+                    offset: offset as u64,
+                });
+            }
+        }
+        let slot = self.slot_idx;
+        Ok((self.fbos[slot] as c_int, slot))
+    }
+
+    pub fn finish_dmabuf_slot(&mut self, slot: usize) -> Option<VideoDmabuf> {
+        unsafe { (self.gl_finish)() };
+        self.slot_idx = 1 - slot;
+        self.dmabufs[slot].clone()
     }
 
     /// Issue async `glReadPixels` into PBO[pbo_idx] and map the completed
     /// PBO[1 - pbo_idx] from the previous frame. Zero GPU pipeline stall.
-    /// On the very first frame (when no previous PBO exists yet), falls back to
-    /// mapping the current PBO immediately so the first frame displays right away.
     pub fn read_async_pbo(&mut self, out: &mut Vec<u8>) -> bool {
         let [w, h] = self.size;
-        if w == 0 || h == 0 || self.fbo == 0 {
+        if w == 0 || h == 0 || self.fbos[0] == 0 || self.pbos[0] == 0 {
             return false;
         }
         let byte_len = (w as usize) * (h as usize) * 4;
@@ -413,7 +617,7 @@ impl EglGlContext {
         let write_idx = self.pbo_idx;
         let read_idx = 1 - write_idx;
         unsafe {
-            (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
+            (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[0]);
             (self.gl_pixel_store_i)(GL_PACK_ALIGNMENT, 4);
             (self.gl_bind_buffer)(GL_PIXEL_PACK_BUFFER, self.pbos[write_idx]);
             (self.gl_read_pixels)(
@@ -455,21 +659,31 @@ impl EglGlContext {
 
     fn destroy_targets(&mut self) {
         unsafe {
+            self.dmabufs = [None, None];
+            if let Some(destroy_image) = self.egl_destroy_image_khr {
+                for img in &mut self.egl_images {
+                    if *img != EGL_NO_IMAGE_KHR {
+                        destroy_image(self.display, *img);
+                        *img = EGL_NO_IMAGE_KHR;
+                    }
+                }
+            }
             if self.pbos[0] != 0 || self.pbos[1] != 0 {
                 (self.gl_delete_buffers)(2, self.pbos.as_ptr());
                 self.pbos = [0, 0];
             }
-            if self.fbo != 0 {
-                (self.gl_delete_framebuffers)(1, &self.fbo);
-                self.fbo = 0;
+            if self.fbos[0] != 0 || self.fbos[1] != 0 {
+                (self.gl_delete_framebuffers)(2, self.fbos.as_ptr());
+                self.fbos = [0, 0];
             }
-            if self.tex != 0 {
-                (self.gl_delete_textures)(1, &self.tex);
-                self.tex = 0;
+            if self.texs[0] != 0 || self.texs[1] != 0 {
+                (self.gl_delete_textures)(2, self.texs.as_ptr());
+                self.texs = [0, 0];
             }
         }
         self.size = [0, 0];
         self.pbo_filled = [false, false];
+        self.slot_idx = 0;
     }
 }
 

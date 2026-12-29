@@ -1,15 +1,186 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use guillotiere::{SimpleAtlasAllocator, size2};
 use oxreact_paint::{ClipShape, FillRule, Frame, GradientGeometry, Matrix, PathBrush, Primitive};
 use oxreact_types::Rect;
 use vello::{
-    kurbo::{Affine, BezPath, Shape, Vec2},
+    kurbo::{Affine, BezPath, PathEl, Shape, Vec2},
     peniko::{Brush, Color, ColorStop, Extend, Fill, Gradient},
 };
 
 use super::color::{dynamic, hue, srgb, tag};
 use crate::{Error, SCENE_FORMAT, extent};
+
+#[derive(Clone, Debug)]
+pub(super) struct CachedPaths {
+    hash: u64,
+    view: wgpu::TextureView,
+    clips: Vec<Option<Sprite>>,
+    items: Vec<Option<Sprite>>,
+}
+
+fn hash_bez_path(path: &BezPath, h: &mut DefaultHasher) {
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                0u8.hash(h);
+                p.x.to_bits().hash(h);
+                p.y.to_bits().hash(h);
+            }
+            PathEl::LineTo(p) => {
+                1u8.hash(h);
+                p.x.to_bits().hash(h);
+                p.y.to_bits().hash(h);
+            }
+            PathEl::QuadTo(p1, p2) => {
+                2u8.hash(h);
+                p1.x.to_bits().hash(h);
+                p1.y.to_bits().hash(h);
+                p2.x.to_bits().hash(h);
+                p2.y.to_bits().hash(h);
+            }
+            PathEl::CurveTo(p1, p2, p3) => {
+                3u8.hash(h);
+                p1.x.to_bits().hash(h);
+                p1.y.to_bits().hash(h);
+                p2.x.to_bits().hash(h);
+                p2.y.to_bits().hash(h);
+                p3.x.to_bits().hash(h);
+                p3.y.to_bits().hash(h);
+            }
+            PathEl::ClosePath => 4u8.hash(h),
+        }
+    }
+    0xFFu8.hash(h);
+}
+
+fn hash_paint_color(c: oxreact_paint::PaintColor, h: &mut DefaultHasher) {
+    std::mem::discriminant(&c.space).hash(h);
+    for v in c.rgba {
+        v.to_bits().hash(h);
+    }
+}
+
+fn hash_brush(brush: &PathBrush, h: &mut DefaultHasher) {
+    match brush {
+        PathBrush::Color(c) => {
+            0u8.hash(h);
+            hash_paint_color(*c, h);
+        }
+        PathBrush::Gradient(g) => {
+            1u8.hash(h);
+            match g.geometry {
+                GradientGeometry::Linear { start, end } => {
+                    0u8.hash(h);
+                    start.x.to_bits().hash(h);
+                    start.y.to_bits().hash(h);
+                    end.x.to_bits().hash(h);
+                    end.y.to_bits().hash(h);
+                }
+                GradientGeometry::Radial { center, radii } => {
+                    1u8.hash(h);
+                    center.x.to_bits().hash(h);
+                    center.y.to_bits().hash(h);
+                    radii.width.to_bits().hash(h);
+                    radii.height.to_bits().hash(h);
+                }
+                GradientGeometry::Conic {
+                    center,
+                    start_angle,
+                } => {
+                    2u8.hash(h);
+                    center.x.to_bits().hash(h);
+                    center.y.to_bits().hash(h);
+                    start_angle.to_bits().hash(h);
+                }
+            }
+            std::mem::discriminant(&g.interpolation).hash(h);
+            std::mem::discriminant(&g.hue).hash(h);
+            g.repeating.hash(h);
+            g.stops.len().hash(h);
+            for (pos, col) in g.stops.iter() {
+                pos.to_bits().hash(h);
+                hash_paint_color(*col, h);
+            }
+            g.hints.len().hash(h);
+            for hint in g.hints.iter() {
+                hint.map(f32::to_bits).hash(h);
+            }
+        }
+    }
+}
+
+fn hash_fill_rule(rule: FillRule, h: &mut DefaultHasher) {
+    match rule {
+        FillRule::NonZero => 0u8.hash(h),
+        FillRule::EvenOdd => 1u8.hash(h),
+    }
+}
+
+fn hash_jobs(
+    width: u32,
+    height: u32,
+    clip_count: usize,
+    item_count: usize,
+    jobs: &[Job<'_>],
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    width.hash(&mut h);
+    height.hash(&mut h);
+    clip_count.hash(&mut h);
+    item_count.hash(&mut h);
+    jobs.len().hash(&mut h);
+    for job in jobs {
+        job.index.hash(&mut h);
+        job.origin.x.to_bits().hash(&mut h);
+        job.origin.y.to_bits().hash(&mut h);
+        job.size.hash(&mut h);
+        job.aligned.hash(&mut h);
+        for c in job.pixel_grid.as_coeffs() {
+            c.to_bits().hash(&mut h);
+        }
+        match job.source {
+            Source::Clip(path, rule) => {
+                0u8.hash(&mut h);
+                hash_fill_rule(rule, &mut h);
+                hash_bez_path(path, &mut h);
+            }
+            Source::Item(item) => {
+                1u8.hash(&mut h);
+                hash_bez_path(item.path.as_ref(), &mut h);
+                match &item.fill {
+                    None => 0u8.hash(&mut h),
+                    Some((brush, rule)) => {
+                        1u8.hash(&mut h);
+                        hash_fill_rule(*rule, &mut h);
+                        hash_brush(brush, &mut h);
+                    }
+                }
+                match &item.stroke {
+                    None => 0u8.hash(&mut h),
+                    Some((brush, stroke)) => {
+                        1u8.hash(&mut h);
+                        hash_brush(brush, &mut h);
+                        stroke.width.to_bits().hash(&mut h);
+                        stroke.miter_limit.to_bits().hash(&mut h);
+                        std::mem::discriminant(&stroke.join).hash(&mut h);
+                        std::mem::discriminant(&stroke.start_cap).hash(&mut h);
+                        std::mem::discriminant(&stroke.end_cap).hash(&mut h);
+                        stroke.dash_offset.to_bits().hash(&mut h);
+                        stroke.dash_pattern.len().hash(&mut h);
+                        for d in stroke.dash_pattern.iter() {
+                            d.to_bits().hash(&mut h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    h.finish()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Sprite {
@@ -153,6 +324,7 @@ struct Job<'a> {
 }
 
 impl Paths {
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -161,6 +333,7 @@ impl Paths {
         frame: &Frame,
         scale: f64,
         matrices: &[Matrix],
+        cache: &mut Option<CachedPaths>,
     ) -> Result<Self, Error> {
         let mut paths = Self {
             view: placeholder.clone(),
@@ -275,6 +448,25 @@ impl Paths {
                 height
             );
         }
+        let hash = hash_jobs(
+            width,
+            height,
+            paths.clips.len(),
+            paths.items.len(),
+            &jobs,
+        );
+        if let Some(cached) = cache.as_ref()
+            && cached.hash == hash
+        {
+            if super::gpu_trace_enabled() {
+                eprintln!("oxreact-gpu-trace paths.cache_hit hash=0x{hash:x}");
+            }
+            return Ok(Self {
+                view: cached.view.clone(),
+                clips: cached.clips.clone(),
+                items: cached.items.clone(),
+            });
+        }
         let atlas = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("oxreact Vello path atlas"),
             size: extent(width, height),
@@ -337,6 +529,12 @@ impl Paths {
                 t.elapsed().as_secs_f64() * 1000.0
             );
         }
+        *cache = Some(CachedPaths {
+            hash,
+            view: paths.view.clone(),
+            clips: paths.clips.clone(),
+            items: paths.items.clone(),
+        });
         Ok(paths)
     }
 }

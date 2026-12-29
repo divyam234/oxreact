@@ -83,13 +83,29 @@ pub struct SubtitleStyle {
     pub bg_opacity: f64,
 }
 
-/// Unified RGB0/RGBA8 frame snapshot produced by both Tier 1 (GPU OpenGL ES +
-/// async double-buffered PBO) and Tier 2 (`MPV_RENDER_API_TYPE_SW` fallback).
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub struct VideoDmabuf {
+    pub surface_id: u64,
+    pub fd: Arc<std::os::unix::io::OwnedFd>,
+    pub modifier: u64,
+    pub stride: u64,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum VideoFrameData {
+    Pixels { stride: u32, pixels: Arc<[u8]> },
+    #[cfg(unix)]
+    Dmabuf(VideoDmabuf),
+}
+
+/// Unified frame snapshot produced by Tier 1 zero-copy EGL DMA-BUF, Tier 1b
+/// EGL async double-buffered PBO, or Tier 2 `MPV_RENDER_API_TYPE_SW` fallback.
 /// Alpha byte is ignored by the GPU shader so zero CPU alpha-fill pass runs.
 #[derive(Clone, Debug)]
 pub struct VideoFrameSnapshot {
     pub generation: u64,
     pub size: [u32; 2],
-    pub stride: u32,
-    pub pixels: Arc<[u8]>,
+    pub data: VideoFrameData,
 }

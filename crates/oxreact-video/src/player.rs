@@ -22,14 +22,15 @@ use crate::ffi::{
     MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
     MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK,
     MPV_EVENT_SHUTDOWN, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG,
-    MPV_FORMAT_INT64, MPV_RENDER_PARAM_API_TYPE,
-    MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID,
+    MPV_FORMAT_INT64, MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+    MPV_RENDER_PARAM_DRM_DISPLAY_V2, MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID,
     MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_PARAM_SW_FORMAT,
     MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE, MPV_RENDER_PARAM_SW_STRIDE,
     MPV_RENDER_UPDATE_FRAME, MpvLib, mpv_event_end_file, mpv_event_property, mpv_handle,
-    mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_context, mpv_render_param,
+    mpv_opengl_drm_params_v2, mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_context,
+    mpv_render_param,
 };
-use crate::types::{SubtitleStyle, VideoEvent, VideoFrameSnapshot, VideoStats};
+use crate::types::{SubtitleStyle, VideoEvent, VideoFrameData, VideoFrameSnapshot, VideoStats};
 
 pub(crate) enum Command {
     Load(String),
@@ -60,13 +61,12 @@ impl FrameSlot {
         }
     }
 
-    pub fn publish(&self, size: [u32; 2], stride: u32, pixels: Arc<[u8]>) -> u64 {
+    pub fn publish(&self, size: [u32; 2], data: VideoFrameData) -> u64 {
         let next = self.generation.load(Ordering::Relaxed).wrapping_add(1).max(1);
         *self.latest.lock().unwrap() = Some(VideoFrameSnapshot {
             generation: next,
             size,
-            stride,
-            pixels,
+            data,
         });
         self.generation.store(next, Ordering::Release);
         next
@@ -172,6 +172,7 @@ impl MpvPlayer {
         render_wake: Arc<dyn Fn() + Send + Sync>,
         event_wake: Arc<dyn Fn() + Send + Sync>,
         global_epoch: Arc<AtomicU64>,
+        dmabuf_enabled: Arc<AtomicBool>,
         allow_gl: bool,
         is_audio_only: bool,
     ) -> Result<Self, String> {
@@ -196,6 +197,7 @@ impl MpvPlayer {
                     state_bg,
                     wake_bg,
                     global_epoch,
+                    dmabuf_enabled,
                     allow_gl && !is_audio_only,
                     is_audio_only,
                 );
@@ -248,6 +250,7 @@ enum RenderBackend {
         egl: Box<crate::egl_gl::EglGlContext>,
         ctx: *mut mpv_render_context,
         scratch: Vec<u8>,
+        active_dmabuf: bool,
     },
     Sw {
         ctx: *mut mpv_render_context,
@@ -261,7 +264,15 @@ impl RenderBackend {
         match self {
             Self::None => "audio-only",
             #[cfg(target_os = "linux")]
-            Self::Gl { .. } => "mpv-egl-pbo",
+            Self::Gl {
+                active_dmabuf: true,
+                ..
+            } => "mpv-egl-dmabuf",
+            #[cfg(target_os = "linux")]
+            Self::Gl {
+                active_dmabuf: false,
+                ..
+            } => "mpv-egl-pbo",
             Self::Sw { .. } => "mpv-sw",
         }
     }
@@ -297,20 +308,49 @@ fn init_render_backend(
                     get_proc_address_ctx: (&mut *egl_box as *mut crate::egl_gl::EglGlContext)
                         .cast(),
                 };
-                let mut params = [
-                    mpv_render_param {
-                        type_: MPV_RENDER_PARAM_API_TYPE,
-                        data: MpvLib::api_gl_ptr(),
-                    },
-                    mpv_render_param {
-                        type_: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
-                        data: (&init as *const mpv_opengl_init_params) as *mut c_void,
-                    },
-                    mpv_render_param {
-                        type_: MPV_RENDER_PARAM_INVALID,
-                        data: ptr::null_mut(),
-                    },
-                ];
+                let drm_fd = egl_box.drm_fd();
+                let drm_params = mpv_opengl_drm_params_v2 {
+                    fd: -1,
+                    crtc_id: 0,
+                    connector_id: 0,
+                    atomic_request_ptr: ptr::null_mut(),
+                    render_fd: drm_fd,
+                };
+                let mut params = if drm_fd >= 0 {
+                    vec![
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_API_TYPE,
+                            data: MpvLib::api_gl_ptr(),
+                        },
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                            data: (&init as *const mpv_opengl_init_params) as *mut c_void,
+                        },
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_DRM_DISPLAY_V2,
+                            data: (&drm_params as *const mpv_opengl_drm_params_v2) as *mut c_void,
+                        },
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_INVALID,
+                            data: ptr::null_mut(),
+                        },
+                    ]
+                } else {
+                    vec![
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_API_TYPE,
+                            data: MpvLib::api_gl_ptr(),
+                        },
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                            data: (&init as *const mpv_opengl_init_params) as *mut c_void,
+                        },
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_INVALID,
+                            data: ptr::null_mut(),
+                        },
+                    ]
+                };
                 let mut ctx: *mut mpv_render_context = ptr::null_mut();
                 let rc = unsafe { (lib.render_context_create)(&mut ctx, mpv, params.as_mut_ptr()) };
                 if rc >= 0 && !ctx.is_null() {
@@ -318,6 +358,7 @@ fn init_render_backend(
                         egl: egl_box,
                         ctx,
                         scratch: Vec::new(),
+                        active_dmabuf: false,
                     };
                 }
                 eprintln!(
@@ -388,7 +429,8 @@ fn configure_mpv_options(lib: &'static MpvLib, mpv: *mut mpv_handle, is_audio_on
             lib.set_option_str(mpv, "vid", "no");
         } else {
             lib.set_option_str(mpv, "vo", "libmpv");
-            lib.set_option_str(mpv, "hwdec", "auto-safe");
+            lib.set_option_str(mpv, "hwdec", "vaapi,auto-safe");
+            lib.set_option_str(mpv, "gpu-hwdec-interop", "auto");
         }
     }
 }
@@ -399,6 +441,7 @@ fn run_player_thread(
     state: Arc<SharedPlayerState>,
     wake: Arc<WakeSignal>,
     global_epoch: Arc<AtomicU64>,
+    dmabuf_enabled: Arc<AtomicBool>,
     allow_gl: bool,
     is_audio_only: bool,
 ) {
@@ -768,7 +811,11 @@ fn run_player_thread(
             let flags = unsafe { (lib.render_context_update)(render_ctx) };
             if (flags & MPV_RENDER_UPDATE_FRAME) != 0 {
                 let size = pick_render_size(last_video_size, target_size);
-                if size[0] > 0 && size[1] > 0 && render_one_frame(lib, &mut backend, size, &state) {
+                let use_dmabuf = dmabuf_enabled.load(Ordering::Acquire);
+                if size[0] > 0
+                    && size[1] > 0
+                    && render_one_frame(lib, &mut backend, size, &state, use_dmabuf)
+                {
                     global_epoch.fetch_add(1, Ordering::AcqRel);
                     (wake.render_wake)();
                 }
@@ -812,11 +859,66 @@ fn render_one_frame(
     backend: &mut RenderBackend,
     size: [u32; 2],
     state: &SharedPlayerState,
+    use_dmabuf: bool,
 ) -> bool {
     match backend {
         RenderBackend::None => false,
         #[cfg(target_os = "linux")]
-        RenderBackend::Gl { egl, ctx, scratch } => {
+        RenderBackend::Gl {
+            egl,
+            ctx,
+            scratch,
+            active_dmabuf,
+        } => {
+            if use_dmabuf && egl.supports_dmabuf() {
+                match egl.ensure_target_dmabuf(size) {
+                    Ok((fbo, slot)) => {
+                        let fbo_param = mpv_opengl_fbo {
+                            fbo,
+                            w: size[0] as c_int,
+                            h: size[1] as c_int,
+                            internal_format: 0,
+                        };
+                        let mut flip_y: c_int = 0;
+                        let mut block: c_int = 0;
+                        let mut params = [
+                            mpv_render_param {
+                                type_: MPV_RENDER_PARAM_OPENGL_FBO,
+                                data: (&fbo_param as *const mpv_opengl_fbo) as *mut c_void,
+                            },
+                            mpv_render_param {
+                                type_: MPV_RENDER_PARAM_FLIP_Y,
+                                data: (&mut flip_y as *mut c_int).cast(),
+                            },
+                            mpv_render_param {
+                                type_: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                                data: (&mut block as *mut c_int).cast(),
+                            },
+                            mpv_render_param {
+                                type_: MPV_RENDER_PARAM_INVALID,
+                                data: ptr::null_mut(),
+                            },
+                        ];
+                        let rc = unsafe { (lib.render_context_render)(*ctx, params.as_mut_ptr()) };
+                        if rc < 0 {
+                            return false;
+                        }
+                        let exported = egl.finish_dmabuf_slot(slot);
+                        unsafe { (lib.render_context_report_swap)(*ctx) };
+                        if let Some(dmabuf) = exported {
+                            *active_dmabuf = true;
+                            state.slot.publish(size, VideoFrameData::Dmabuf(dmabuf));
+                            return true;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "oxreact-video: DMA-BUF export unavailable ({err}); falling back to PBO"
+                        );
+                    }
+                }
+            }
+            *active_dmabuf = false;
             let Ok(fbo) = egl.ensure_target(size) else {
                 return false;
             };
@@ -854,7 +956,13 @@ fn render_one_frame(
             unsafe { (lib.render_context_report_swap)(*ctx) };
             if ok {
                 let pixels: Arc<[u8]> = Arc::from(scratch.as_slice());
-                state.slot.publish(size, size[0] * 4, pixels);
+                state.slot.publish(
+                    size,
+                    VideoFrameData::Pixels {
+                        stride: size[0] * 4,
+                        pixels,
+                    },
+                );
             }
             ok
         }
@@ -906,7 +1014,13 @@ fn render_one_frame(
             unsafe { (lib.render_context_report_swap)(*ctx) };
             *front = idx;
             let pixels: Arc<[u8]> = Arc::from(buffers[idx].as_slice());
-            state.slot.publish(size, stride as u32, pixels);
+            state.slot.publish(
+                size,
+                VideoFrameData::Pixels {
+                    stride: stride as u32,
+                    pixels,
+                },
+            );
             true
         }
     }

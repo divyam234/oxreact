@@ -269,8 +269,22 @@ fn device_descriptor() -> wgpu::DeviceDescriptor<'static> {
     }
 }
 
+fn device_descriptor_for(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    let mut desc = device_descriptor();
+    #[cfg(target_os = "linux")]
+    if adapter
+        .features()
+        .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+    {
+        desc.required_features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    }
+    desc
+}
+
 async fn connect(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), Error> {
-    Ok(adapter.request_device(&device_descriptor()).await?)
+    Ok(adapter
+        .request_device(&device_descriptor_for(adapter))
+        .await?)
 }
 
 fn validate_extent(device: &wgpu::Device, [width, height]: [u32; 2]) -> Result<(), Error> {

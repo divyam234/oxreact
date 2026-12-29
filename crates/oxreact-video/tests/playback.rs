@@ -100,8 +100,12 @@ fn decodes_mkv_h264_ac3_ass_when_libmpv_present() {
             }
         }
         if let Some(snap) = registry.frame_snapshot(doc, node) {
-            if snap.size[0] > 0 && snap.size[1] > 0 && snap.pixels.iter().any(|&b| b > 16) {
-                non_black = true;
+            if snap.size[0] > 0 && snap.size[1] > 0 {
+                if let oxreact_video::VideoFrameData::Pixels { pixels, .. } = &snap.data {
+                    if pixels.iter().any(|&b| b > 16) {
+                        non_black = true;
+                    }
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(25));

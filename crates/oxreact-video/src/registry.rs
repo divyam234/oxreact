@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use oxreact_types::{DocumentId, NodeId};
@@ -15,6 +15,7 @@ use crate::types::{SubtitleStyle, VideoEvent, VideoFrameSnapshot, VideoStats};
 pub struct VideoSurfaceRegistry {
     players: Mutex<HashMap<(DocumentId, NodeId), Arc<MpvPlayer>>>,
     epoch: Arc<AtomicU64>,
+    dmabuf_enabled: Arc<AtomicBool>,
     render_wake: Mutex<Arc<dyn Fn() + Send + Sync>>,
     event_wake: Mutex<Arc<dyn Fn() + Send + Sync>>,
     allow_dmabuf: bool,
@@ -40,10 +41,19 @@ impl VideoSurfaceRegistry {
         Self {
             players: Mutex::new(HashMap::new()),
             epoch: Arc::new(AtomicU64::new(0)),
+            dmabuf_enabled: Arc::new(AtomicBool::new(false)),
             render_wake: Mutex::new(Arc::new(|| {})),
             event_wake: Mutex::new(Arc::new(|| {})),
             allow_dmabuf,
         }
+    }
+
+    pub fn set_dmabuf_enabled(&self, enabled: bool) {
+        self.dmabuf_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn disable_dmabuf(&self) {
+        self.dmabuf_enabled.store(false, Ordering::Release);
     }
 
     pub fn set_render_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -78,6 +88,7 @@ impl VideoSurfaceRegistry {
             render_wake,
             event_wake,
             Arc::clone(&self.epoch),
+            Arc::clone(&self.dmabuf_enabled),
             self.allow_dmabuf,
             is_audio_only,
         )?;

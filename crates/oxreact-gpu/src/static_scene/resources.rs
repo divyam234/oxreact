@@ -96,6 +96,14 @@ struct VideoTextureEntry {
     view: wgpu::TextureView,
 }
 
+#[cfg(target_os = "linux")]
+struct DmabufTextureEntry {
+    surface_id: u64,
+    size: [u32; 2],
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 pub(super) struct Resources {
     watermark: ResourceSeq,
     floor: ResourceSeq,
@@ -108,6 +116,8 @@ pub(super) struct Resources {
     canvas_states: HashMap<(DocumentId, NodeId), oxreact_canvas::Context>,
     video_registry: Option<Arc<oxreact_video::VideoSurfaceRegistry>>,
     video_textures: RefCell<HashMap<(DocumentId, NodeId), VideoTextureEntry>>,
+    #[cfg(target_os = "linux")]
+    dmabuf_textures: RefCell<HashMap<(DocumentId, NodeId), Vec<DmabufTextureEntry>>>,
     pages: Vec<Option<Page>>,
     belt: StagingBelt,
 }
@@ -154,6 +164,8 @@ impl Resources {
             canvas_states: HashMap::new(),
             video_registry: None,
             video_textures: RefCell::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            dmabuf_textures: RefCell::new(HashMap::new()),
             pages: Vec::new(),
             belt: StagingBelt::new(device.clone(), BELT_CHUNK),
         }
@@ -166,6 +178,8 @@ impl Resources {
     pub fn set_video_registry(&mut self, registry: Arc<oxreact_video::VideoSurfaceRegistry>) {
         self.video_registry = Some(registry);
         self.video_textures.borrow_mut().clear();
+        #[cfg(target_os = "linux")]
+        self.dmabuf_textures.borrow_mut().clear();
     }
 
     pub fn video_epoch(&self) -> u64 {
@@ -182,49 +196,108 @@ impl Resources {
         let registry = self.video_registry.as_ref()?;
         let Some(snapshot) = registry.frame_snapshot(document, id) else {
             self.video_textures.borrow_mut().remove(&(document, id));
+            #[cfg(target_os = "linux")]
+            self.dmabuf_textures.borrow_mut().remove(&(document, id));
             return None;
         };
         let [w, h] = snapshot.size;
-        if w == 0 || h == 0 || snapshot.stride < w * 4 {
+        if w == 0 || h == 0 {
             return None;
         }
-        let mut cache = self.video_textures.borrow_mut();
-        let needs_alloc = cache
-            .get(&(document, id))
-            .is_none_or(|entry| entry.size != [w, h]);
-        if needs_alloc {
-            let tex = texture(device, [w, h], crate::SCENE_FORMAT);
-            let view = tex.create_view(&Default::default());
-            cache.insert(
-                (document, id),
-                VideoTextureEntry {
-                    generation: u64::MAX,
-                    size: [w, h],
-                    texture: tex,
-                    view,
-                },
-            );
+        match snapshot.data {
+            oxreact_video::VideoFrameData::Pixels { stride, pixels } => {
+                if stride < w * 4 {
+                    return None;
+                }
+                #[cfg(target_os = "linux")]
+                self.dmabuf_textures.borrow_mut().remove(&(document, id));
+                let mut cache = self.video_textures.borrow_mut();
+                let needs_alloc = cache
+                    .get(&(document, id))
+                    .is_none_or(|entry| entry.size != [w, h]);
+                if needs_alloc {
+                    let tex = texture(device, [w, h], crate::SCENE_FORMAT);
+                    let view = tex.create_view(&Default::default());
+                    cache.insert(
+                        (document, id),
+                        VideoTextureEntry {
+                            generation: u64::MAX,
+                            size: [w, h],
+                            texture: tex,
+                            view,
+                        },
+                    );
+                }
+                let entry = cache.get_mut(&(document, id))?;
+                if entry.generation != snapshot.generation {
+                    queue.write_texture(
+                        entry.texture.as_image_copy(),
+                        &pixels,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(stride),
+                            rows_per_image: Some(h),
+                        },
+                        extent(w, h),
+                    );
+                    entry.generation = snapshot.generation;
+                }
+                Some(Placement {
+                    texture: entry.texture.clone(),
+                    view: entry.view.clone(),
+                    rect: [0, 0, w, h],
+                    slot: None,
+                })
+            }
+            #[cfg(target_os = "linux")]
+            oxreact_video::VideoFrameData::Dmabuf(dmabuf) => {
+                self.video_textures.borrow_mut().remove(&(document, id));
+                let mut cache = self.dmabuf_textures.borrow_mut();
+                let slots = cache.entry((document, id)).or_default();
+                slots.retain(|entry| entry.size == [w, h]);
+                if let Some(entry) = slots.iter().find(|e| e.surface_id == dmabuf.surface_id) {
+                    return Some(Placement {
+                        texture: entry.texture.clone(),
+                        view: entry.view.clone(),
+                        rect: [0, 0, w, h],
+                        slot: None,
+                    });
+                }
+                match import_dmabuf_texture(device, [w, h], &dmabuf) {
+                    Ok(tex) => {
+                        let view = tex.create_view(&Default::default());
+                        let placement = Placement {
+                            texture: tex.clone(),
+                            view: view.clone(),
+                            rect: [0, 0, w, h],
+                            slot: None,
+                        };
+                        if slots.len() >= 2 {
+                            slots.remove(0);
+                        }
+                        slots.push(DmabufTextureEntry {
+                            surface_id: dmabuf.surface_id,
+                            size: [w, h],
+                            texture: tex,
+                            view,
+                        });
+                        Some(placement)
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "oxreact-gpu: Vulkan DMA-BUF import failed ({err}); falling back to PBO"
+                        );
+                        registry.disable_dmabuf();
+                        None
+                    }
+                }
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            oxreact_video::VideoFrameData::Dmabuf(_) => {
+                registry.disable_dmabuf();
+                None
+            }
         }
-        let entry = cache.get_mut(&(document, id))?;
-        if entry.generation != snapshot.generation {
-            queue.write_texture(
-                entry.texture.as_image_copy(),
-                &snapshot.pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(snapshot.stride),
-                    rows_per_image: Some(h),
-                },
-                extent(w, h),
-            );
-            entry.generation = snapshot.generation;
-        }
-        Some(Placement {
-            texture: entry.texture.clone(),
-            view: entry.view.clone(),
-            rect: [0, 0, w, h],
-            slot: None,
-        })
     }
 
     pub fn texture_bytes(&self) -> u64 {
@@ -1128,6 +1201,63 @@ fn half_size(bitmap: &Bitmap) -> Bitmap {
         format: bitmap.format,
         pixels: pixels.into(),
     }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn import_dmabuf_texture(
+    device: &wgpu::Device,
+    [width, height]: [u32; 2],
+    dmabuf: &oxreact_video::VideoDmabuf,
+) -> Result<wgpu::Texture, String> {
+    let dup_fd = dmabuf
+        .fd
+        .try_clone()
+        .map_err(|e| format!("dup DMA-BUF fd: {e}"))?;
+    let size = extent(width, height);
+    let hal_desc = wgpu::hal::TextureDescriptor {
+        label: Some("oxreact video dmabuf"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: crate::SCENE_FORMAT,
+        usage: wgpu::wgt::TextureUses::RESOURCE,
+        memory_flags: wgpu::hal::MemoryFlags::empty(),
+        view_formats: Vec::new(),
+    };
+    let wgpu_desc = wgpu::TextureDescriptor {
+        label: Some("oxreact video dmabuf"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: crate::SCENE_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    };
+    let hal_tex = {
+        let Some(hal_dev) = (unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+            return Err("device is not Vulkan".into());
+        };
+        unsafe {
+            hal_dev.texture_from_dmabuf_fd(
+                dup_fd,
+                &hal_desc,
+                dmabuf.modifier,
+                dmabuf.stride,
+                dmabuf.offset,
+            )
+        }
+        .map_err(|e| format!("texture_from_dmabuf_fd: {e}"))?
+    };
+    Ok(unsafe {
+        device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+            hal_tex,
+            &wgpu_desc,
+            wgpu::wgt::TextureUses::RESOURCE,
+        )
+    })
 }
 
 #[cfg(test)]

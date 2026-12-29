@@ -23,8 +23,12 @@ pub(super) struct Params {
 
 impl Params {
     pub fn opacity(amount: f32) -> Self {
+        Self::opacity_at(amount, [0, 0])
+    }
+
+    pub fn opacity_at(amount: f32, origin: [u32; 2]) -> Self {
         Self {
-            values: [amount, 0.0, 0.0, 0.0],
+            values: [amount, origin[0] as f32, origin[1] as f32, 0.0],
             ..Self::zeroed()
         }
     }
@@ -57,14 +61,14 @@ impl Params {
 
     #[allow(dead_code)]
     pub fn backdrop(amount: f32) -> Self {
-        Self::backdrop_at(amount, [0, 0])
+        Self::backdrop_at(amount, [0, 0], [0, 0])
     }
 
-    pub fn backdrop_at(amount: f32, origin: [u32; 2]) -> Self {
+    pub fn backdrop_at(amount: f32, crop_origin: [u32; 2], mask_origin: [u32; 2]) -> Self {
         Self {
             options: [5, 0, 0, 0],
-            values: [amount, origin[0] as f32, origin[1] as f32, 0.0],
-            color: [0.0; 4],
+            values: [amount, crop_origin[0] as f32, crop_origin[1] as f32, 0.0],
+            color: [mask_origin[0] as f32, mask_origin[1] as f32, 0.0, 0.0],
         }
     }
 
