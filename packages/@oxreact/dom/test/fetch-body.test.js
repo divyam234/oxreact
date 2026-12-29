@@ -129,3 +129,19 @@ test("a submitted form reaches a route action as form data", async () => {
   assert.equal(received.get("theme"), "dark");
   assert.equal(received.get("notifications"), "on");
 });
+
+test("new Request(url, existingRequest) preserves method, headers, and raw body bytes", async () => {
+  const { Request } = fetchGlobal();
+  const payload = JSON.stringify({ username: "alice", password: "Secret!123" });
+  const original = new Request("https://example.com/api/v1/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: payload,
+  });
+  const rewritten = new Request("https://other.example/api/v1/auth/login", original);
+  assert.equal(rewritten.url, "https://other.example/api/v1/auth/login");
+  assert.equal(rewritten.method, "POST");
+  assert.equal(rewritten.headers.get("content-type"), "application/json");
+  assert.equal(await rewritten.text(), payload);
+  assert.equal(original.bodyUsed, true);
+});

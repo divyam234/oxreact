@@ -508,16 +508,18 @@ export function createFetch(
 
     constructor(input: string | { toString(): string } | Request, init: RequestInit = {}, clone?: typeof requestClone) {
       const original = input instanceof Request ? input : undefined;
+      const initRequest = init instanceof Request ? init : undefined;
       const url = host.parseURL(original?.url ?? String(input));
       if (url === undefined || url.username || url.password) throw new TypeError("Invalid request URL");
       let method = String(init.method ?? original?.method ?? "GET");
       const upper = method.toUpperCase();
       if (!token.test(method) || ["CONNECT", "TRACE", "TRACK"].includes(upper)) throw new TypeError("Invalid request method");
       if (["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(upper)) method = upper;
-      const inherited = original !== undefined && init.body == null;
-      if (inherited && (original.bodyUsed || original.body?.locked)) throw new TypeError("Request body was already used");
+      const bodySource = initRequest ?? (init.body == null ? original : undefined);
+      const inherited = bodySource !== undefined;
+      if (inherited && (bodySource.bodyUsed || bodySource.body?.locked)) throw new TypeError("Request body was already used");
       const extracted = inherited ? null : extract(host, init.body, global);
-      const bytes = inherited ? requests.get(original)! : extracted?.bytes ?? null;
+      const bytes = inherited ? requests.get(bodySource)! : extracted?.bytes ?? null;
       if (bytes !== null && (method === "GET" || method === "HEAD")) throw new TypeError("GET and HEAD cannot have a body");
       const redirect = init.redirect ?? original?.redirect ?? "follow";
       if (!["follow", "manual", "error"].includes(redirect)) throw new TypeError("Invalid redirect mode");
@@ -527,7 +529,7 @@ export function createFetch(
       if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError("Invalid request signal");
       super(bytes === null ? null : new BodyStream(buffered(bytes.slice()), () => {}));
       requests.set(this, bytes);
-      if (inherited && clone !== requestClone && original.body !== null) void original.body.cancel();
+      if (inherited && clone !== requestClone && bodySource.body !== null) void bodySource.body.cancel();
       this.url = url.href;
       this.method = method;
       this.headers = new Headers(init.headers ?? original?.headers);
