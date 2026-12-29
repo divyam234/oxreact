@@ -308,6 +308,9 @@ impl<'engine> RealmInit<'_, 'engine> {
             .ok_or_else(|| setup("failed to install networking bindings"))?;
         canvas::install(scope, host, sources.canvas.take())
             .ok_or_else(|| setup("failed to install canvas bindings"))?;
+        let video_registry = sources.video_registry.clone();
+        crate::video::install(scope, host, painter.document_id(), video_registry.clone())
+            .ok_or_else(|| setup("failed to install video bindings"))?;
         bitmap::install(scope, host).ok_or_else(|| setup("failed to install bitmap binding"))?;
         data::install(scope, host, &url, sources.blobs.clone())
             .ok_or_else(|| setup("failed to install blob bindings"))?;
@@ -560,6 +563,14 @@ impl<'engine> RealmInit<'_, 'engine> {
             &[global.into(), document.into(), host.into()],
         )
         .map_err(setup)?;
+        let install_video = function(scope, api, "installVideo")?;
+        let video_events = call(
+            scope,
+            install_video,
+            &[global.into(), document.into(), host.into()],
+        )
+        .map_err(setup)?;
+        let video_events = Local::<Function>::try_from(video_events).map_err(setup)?;
         let flush = function(scope, api, "flushDocument")?;
         let focus_fixup = function(scope, api, "runFocusFixup")?;
         let finish = function(scope, api, "finishDocumentStartup")?;
@@ -595,6 +606,8 @@ impl<'engine> RealmInit<'_, 'engine> {
             load_script: Global::new(scope, load_script),
             font_resource: Global::new(scope, font_resource),
             canvas_lost: Global::new(scope, canvas_lost),
+            video_events: Global::new(scope, video_events),
+            video_registry,
             image_resource: Global::new(scope, image_resource),
             host_reply: Global::new(scope, host_reply),
             fullscreen_change: Global::new(scope, fullscreen_change),

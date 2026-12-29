@@ -174,10 +174,13 @@ pub fn render_headless(request: ScreenshotRequest) -> Result<Png, HostError> {
     );
     let (send, readbacks) = mpsc::channel();
     let document = document.with_canvas(move |request| send.send(request).is_ok());
+    let video_registry = Arc::new(oxreact_video::VideoSurfaceRegistry::new(true));
     let mut renderer = pollster::block_on(StaticRenderer::headless_on(request.gpu_adapter))
         .map_err(|error| failure("GpuError", error))?;
+    renderer.set_video_registry(Arc::clone(&video_registry));
     let media = document::desktop_media(None);
     thread::scope(|scope| {
+        let video_for_doc = Arc::clone(&video_registry);
         let document = thread::Builder::new()
             .name("oxreact-document".into())
             .spawn_scoped(scope, move || {
@@ -200,6 +203,7 @@ pub fn render_headless(request: ScreenshotRequest) -> Result<Png, HostError> {
                             resources: document.resources,
                             host_requests: host_service.sender(),
                             canvas: document.canvas,
+                            video_registry: Some(video_for_doc),
                             native: None,
                             updater: false,
                             tap: None,

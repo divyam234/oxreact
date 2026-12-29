@@ -855,7 +855,7 @@ impl Builder<'_, '_> {
     fn is_replaced(&self, owner: NodeId) -> bool {
         matches!(
             self.document.html_element(owner),
-            Some("img" | "canvas" | "iframe")
+            Some("img" | "canvas" | "iframe" | "video")
         ) || self.document.is_svg_root(owner)
     }
 
@@ -896,6 +896,11 @@ impl Builder<'_, '_> {
             Some((
                 IntrinsicSize::dimensions(size[0] as f32, size[1] as f32),
                 Replacement::Canvas(size),
+            ))
+        } else if let Some(size) = self.document.video_size(owner) {
+            Some((
+                IntrinsicSize::dimensions(size[0] as f32, size[1] as f32),
+                Replacement::Video(size),
             ))
         } else if self.document.is_svg_root(owner) {
             Some((

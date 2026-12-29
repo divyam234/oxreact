@@ -147,11 +147,20 @@ pub(crate) fn run_headless_with_inspector(
         let _ = signal.send(Event::Demand);
     });
     let overlays = OverlayControl::new(overlays, demand.clone());
-    let gpu = pollster::block_on(StaticRenderer::headless_on(request.gpu_adapter))
+    let video_registry = Arc::new(oxreact_video::VideoSurfaceRegistry::new(true));
+    {
+        let event_tx = tasks.clone();
+        video_registry.set_event_wake(Arc::new(move || {
+            let _ = event_tx.send(DocumentTask::VideoReady);
+        }));
+    }
+    let mut gpu = pollster::block_on(StaticRenderer::headless_on(request.gpu_adapter))
         .map_err(|error| failure("GpuError", error))?;
+    gpu.set_video_registry(Arc::clone(&video_registry));
     let floor = Arc::new(Mutex::new(Instant::now()));
     let document_clock = Arc::clone(&floor);
     let wake_tasks = tasks.clone();
+    let doc_video_registry = Arc::clone(&video_registry);
     thread::scope(|scope| {
         let document_shutdown = shutdown.clone();
         let doc = thread::Builder::new()
@@ -175,6 +184,7 @@ pub(crate) fn run_headless_with_inspector(
                         tap,
                         forced_layout,
                         inspector,
+                        video_registry: Some(doc_video_registry),
                     },
                     crate::document::DocumentControl {
                         frame_demand: demand,

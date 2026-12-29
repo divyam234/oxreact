@@ -611,6 +611,7 @@ mod tests {
                 resources,
                 host_requests: std::sync::mpsc::channel().0,
                 canvas: None,
+                video_registry: None,
                 native: None,
                 updater: false,
                 tap: Some(recorder.clone()),

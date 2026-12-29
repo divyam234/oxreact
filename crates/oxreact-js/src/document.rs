@@ -167,6 +167,7 @@ pub enum DocumentTask {
         accepted: std::sync::mpsc::Sender<bool>,
     },
     CanvasLost(oxreact_types::DocumentNode),
+    VideoReady,
     ImageResult {
         target: NodeId,
         generation: u32,
@@ -308,6 +309,8 @@ struct Realm {
     load_script: Global<Function>,
     font_resource: Global<Function>,
     canvas_lost: Global<Function>,
+    video_events: Global<Function>,
+    video_registry: Option<Arc<oxreact_video::VideoSurfaceRegistry>>,
     image_resource: Global<Function>,
     host_reply: Global<Function>,
     fullscreen_change: Global<Function>,
@@ -356,6 +359,19 @@ pub struct DocumentRunner<'engine> {
     shutdown: DocumentShutdown,
     // Realm handles drop before their isolate.
     isolate: DocumentIsolate<'engine>,
+}
+
+impl Drop for DocumentRunner<'_> {
+    fn drop(&mut self) {
+        if let Some(registry) = &self.realm.video_registry {
+            registry.retire_document(self.realm.document_id);
+        }
+        for child in &self.children {
+            if let Some(registry) = &child.video_registry {
+                registry.retire_document(child.document_id);
+            }
+        }
+    }
 }
 
 impl fmt::Debug for DocumentRunner<'_> {
@@ -732,6 +748,7 @@ impl<'engine> DocumentRunner<'engine> {
                         self.realm.worker_queued.store(false, Ordering::Release)
                     }
                     DocumentTask::CanvasLost(target) => self.canvas_lost(target)?,
+                    DocumentTask::VideoReady => self.dispatch_video_events()?,
                     DocumentTask::ImageResult {
                         target,
                         generation,
@@ -913,6 +930,24 @@ impl<'engine> DocumentRunner<'engine> {
             }
             Ok(())
         })
+    }
+
+    fn dispatch_video_events(&mut self) -> Result<(), DocumentError> {
+        for realm in std::iter::once(&mut self.realm).chain(&mut self.children) {
+            if realm.video_registry.is_none() {
+                continue;
+            }
+            self.isolate.enter(realm, |scope, realm| {
+                if realm.is_active(scope) {
+                    let dispatch = Local::new(scope, &realm.video_events);
+                    call(scope, dispatch, &[]).map_err(js_error)?;
+                    realm.tasks.checkpoint_after_startup(scope);
+                    realm.request_frame_if_needed(scope);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     pub fn image_result(

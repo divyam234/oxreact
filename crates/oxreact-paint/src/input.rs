@@ -76,6 +76,10 @@ pub enum FragmentContent {
         id: NodeId,
         bitmap_size: [u32; 2],
     },
+    Video {
+        id: NodeId,
+        video_size: [u32; 2],
+    },
     Svg(Arc<[SvgPath]>),
 }
 

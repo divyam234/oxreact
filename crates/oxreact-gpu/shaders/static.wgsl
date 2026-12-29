@@ -60,22 +60,31 @@ fn vertex(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) index:
     return Vertex(vec4f(ndc, 0.0, world.w), index);
 }
 
-fn rounded_distance(point: vec2f, rect: vec4f, radii: array<vec4f, 2>) -> f32 {
+fn corner_distance(offset: vec2f, radius: vec2f) -> f32 {
+    let normalized = (radius - offset) / radius;
+    let slope = length(normalized / radius);
+    return (dot(normalized, normalized) - 1.0) / max(2.0 * slope, 1e-6);
+}
+
+fn rounded_distance(point: vec2f, rect: vec4f, r0: vec4f, r1: vec4f) -> f32 {
     let a = point - rect.xy;
     let b = rect.zw - a;
     let distances = min(a, b);
     let edge = -min(distances.x, distances.y);
-    // A radius may extend past its box midpoint. Test each corner box.
-    let offsets = array(a, vec2f(b.x, a.y), b, vec2f(a.x, b.y));
-    let corners = array(radii[0].xy, radii[0].zw, radii[1].xy, radii[1].zw);
-    for (var i = 0u; i < 4u; i++) {
-        let radius = corners[i];
-        let offset = offsets[i];
-        if all(radius > vec2f(0.0)) && all(offset < radius) {
-            let normalized = (radius - offset) / radius;
-            let slope = length(normalized / radius);
-            return (dot(normalized, normalized) - 1.0) / max(2.0 * slope, 1e-6);
-        }
+    // A radius may extend past its box midpoint. Test each corner box in order.
+    if all(r0.xy > vec2f(0.0)) && all(a < r0.xy) {
+        return corner_distance(a, r0.xy);
+    }
+    let tr = vec2f(b.x, a.y);
+    if all(r0.zw > vec2f(0.0)) && all(tr < r0.zw) {
+        return corner_distance(tr, r0.zw);
+    }
+    if all(r1.xy > vec2f(0.0)) && all(b < r1.xy) {
+        return corner_distance(b, r1.xy);
+    }
+    let bl = vec2f(a.x, b.y);
+    if all(r1.zw > vec2f(0.0)) && all(bl < r1.zw) {
+        return corner_distance(bl, r1.zw);
     }
     return edge;
 }
@@ -85,44 +94,52 @@ fn aa(distance: f32, pixel: f32) -> f32 {
     return clamp(0.5 - distance / max(pixel, 1e-5), 0.0, 1.0);
 }
 
-fn local_pixel(inverse: array<vec4f, 3>, at: vec2f, w: f32) -> f32 {
-    let dx = (vec2f(inverse[0].x, inverse[1].x) - at * inverse[2].x) / w;
-    let dy = (vec2f(inverse[0].y, inverse[1].y) - at * inverse[2].y) / w;
+fn local_pixel(inv0: vec4f, inv1: vec4f, inv2: vec4f, at: vec2f, w: f32) -> f32 {
+    let dx = (vec2f(inv0.x, inv1.x) - at * inv2.x) / w;
+    let dy = (vec2f(inv0.y, inv1.y) - at * inv2.y) / w;
     return max(length(dx), length(dy)) / viewport.scale;
 }
 
 fn clip_amount(mut_id: u32, stop: u32, root: vec3f) -> f32 {
+    if mut_id == stop { return 1.0; }
     var amount = 1.0;
     var id = mut_id;
     loop {
         if id == stop { break; }
-        let clip = clips[id];
-        let w = dot(clip.inverse[2].xyz, root);
+        let cflags = clips[id].flags;
+        if cflags.y == 3u { return 0.0; }
+        let inv2 = clips[id].inverse[2];
+        let w = dot(inv2.xyz, root);
         if w <= 0.0 { return 0.0; }
-        let local = vec2f(dot(clip.inverse[0].xyz, root), dot(clip.inverse[1].xyz, root)) / w;
-        let uv = (local - clip.shape.xy) / clip.shape.zw;
-        if clip.flags.y == 2u {
+        let inv0 = clips[id].inverse[0];
+        let inv1 = clips[id].inverse[1];
+        let local = vec2f(dot(inv0.xyz, root), dot(inv1.xyz, root)) / w;
+        let shape = clips[id].shape;
+        if cflags.y == 2u {
+            let uv = (local - shape.xy) / shape.zw;
             if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) { return 0.0; }
-            let texels = clip.texels;
+            let texels = clips[id].texels;
             let texel = texels.xy + clamp(uv * texels.zw, vec2f(0.5), texels.zw - 0.5);
-            if clip.flags.z != 0u {
+            if cflags.z != 0u {
                 amount *= textureLoad(path_atlas, vec2i(floor(texel)), 0).a;
             } else {
                 amount *= textureSampleLevel(path_atlas, linear_sampler, texel / vec2f(textureDimensions(path_atlas)), 0.0).a;
             }
-        } else if clip.flags.y == 3u {
-            return 0.0;
+        } else if cflags.y == 1u {
+            let edges = max(shape.xy - local, local - (shape.xy + shape.zw));
+            let distance = max(
+                select(-1e10, edges.x, cflags.z != 0u),
+                select(-1e10, edges.y, cflags.w != 0u)
+            );
+            amount *= aa(distance, local_pixel(inv0, inv1, inv2, local, w));
         } else {
-            var distance = rounded_distance(local, clip.shape, clip.radii);
-            if clip.flags.y == 1u {
-                let edges = max(clip.shape.xy - local, local - (clip.shape.xy + clip.shape.zw));
-                distance = max(select(-1e10, edges.x, clip.flags.z != 0u),
-                               select(-1e10, edges.y, clip.flags.w != 0u));
-            }
-            amount *= aa(distance, local_pixel(clip.inverse, local, w));
+            let r0 = clips[id].radii[0];
+            let r1 = clips[id].radii[1];
+            let distance = rounded_distance(local, shape, r0, r1);
+            amount *= aa(distance, local_pixel(inv0, inv1, inv2, local, w));
         }
         if amount <= 0.0 { return 0.0; }
-        id = clip.flags.x;
+        id = cflags.x;
     }
     return amount;
 }
@@ -135,16 +152,16 @@ fn texel_center(rect: vec4f, point: vec2f) -> vec2f {
     return clamp(point, rect.xy + 0.5, rect.xy + rect.zw - 0.5);
 }
 
-fn tile_point(item: Instance, point: vec2f) -> vec2f {
-    let delta = point - item.tile.xy;
-    let period = max(item.period.xy, vec2f(1e-5));
+fn tile_point(tile_rect: vec4f, period_xy: vec2f, point: vec2f) -> vec2f {
+    let delta = point - tile_rect.xy;
+    let period = max(period_xy, vec2f(1e-5));
     let wrapped = delta - floor(delta / period) * period;
-    return item.tile.xy + select(delta, wrapped, item.period.xy > vec2f(0.0));
+    return tile_rect.xy + select(delta, wrapped, period_xy > vec2f(0.0));
 }
 
-fn inside_tile(item: Instance, point: vec2f) -> bool {
-    let delta = point - item.tile.xy;
-    return all(delta >= vec2f(0.0)) && all(delta < item.tile.zw);
+fn inside_tile(tile_rect: vec4f, point: vec2f) -> bool {
+    let delta = point - tile_rect.xy;
+    return all(delta >= vec2f(0.0)) && all(delta < tile_rect.zw);
 }
 
 // Vello writes straight alpha. Convert the taps before interpolation.
@@ -158,68 +175,119 @@ fn sample_straight(at: vec2f, rect: vec4f) -> vec4f {
     return mix(top, bottom, t.y);
 }
 
-fn sample_image(item: Instance, point: vec2f, pixel: f32) -> vec4f {
-    var uv = (point - item.shape.xy) / item.shape.zw;
+fn sample_image(idx: u32, point: vec2f, pixel: f32) -> vec4f {
+    let shape = items[idx].shape;
+    let tiled = items[idx].period.z != 0.0;
+    var uv = (point - shape.xy) / shape.zw;
     var coverage = 1.0;
-    if item.period.z != 0.0 {
-        let local = tile_point(item, point);
-        if !inside_tile(item, local) { return vec4f(0.0); }
-        uv = (local - item.tile.xy) / item.tile.zw;
-        coverage = aa(rounded_distance(point, item.shape, item.radii), pixel);
+    if tiled {
+        let tile_rect = items[idx].tile;
+        let local = tile_point(tile_rect, items[idx].period.xy, point);
+        if !inside_tile(tile_rect, local) { return vec4f(0.0); }
+        uv = (local - tile_rect.xy) / tile_rect.zw;
+        coverage = aa(rounded_distance(point, shape, items[idx].radii[0], items[idx].radii[1]), pixel);
     }
-    let texel = texel_center(item.texels, item.sample_rect.xy + uv * item.sample_rect.zw);
-    let straight = (item.flags.w & 2u) != 0u;
-    if (item.flags.w & 1u) == 0u {
+    let texels = items[idx].texels;
+    let sample_rect = items[idx].sample_rect;
+    let texel = texel_center(texels, sample_rect.xy + uv * sample_rect.zw);
+    let flags_w = items[idx].flags.w;
+    let straight = (flags_w & 2u) != 0u;
+    let opaque = (flags_w & 4u) != 0u;
+    if (flags_w & 1u) == 0u {
         let sample = textureLoad(image, vec2i(floor(texel)), 0);
-        return select(sample, premul(sample), straight) * coverage;
+        let mapped = select(sample, premul(sample), straight);
+        return select(mapped, vec4f(sample.rgb, 1.0), opaque) * coverage;
     }
     if straight {
-        return sample_straight(texel, item.texels) * coverage;
+        return sample_straight(texel, texels) * coverage;
     }
     // Match the fractional weights of Chromium's software replaced-image
-    // sampling. CSS background tiles and glyph masks use the full coordinates.
-    let replaced = item.flags.z == 4u && item.period.z == 0.0;
+    // sampling. CSS background tiles, glyph masks, and opaque video use full coordinates.
+    let replaced = items[idx].flags.z == 4u && !tiled && !opaque;
     let sample = select(texel, floor(texel * 16.0 + 1e-4) / 16.0, replaced);
-    return textureSampleLevel(image, linear_sampler, sample / vec2f(textureDimensions(image)), 0.0) * coverage;
+    let sampled = textureSampleLevel(image, linear_sampler, sample / vec2f(textureDimensions(image)), 0.0);
+    return select(sampled, vec4f(sampled.rgb, 1.0), opaque) * coverage;
 }
 
-fn sample_path(item: Instance, point: vec2f) -> vec4f {
-    let uv = (point - item.shape.xy) / item.shape.zw;
-    let texel = texel_center(item.texels, item.texels.xy + uv * item.texels.zw);
-    if item.flags.w != 0u {
+fn sample_path(idx: u32, point: vec2f) -> vec4f {
+    let shape = items[idx].shape;
+    let texels = items[idx].texels;
+    let uv = (point - shape.xy) / shape.zw;
+    let texel = texel_center(texels, texels.xy + uv * texels.zw);
+    if items[idx].flags.w != 0u {
         return premul(textureLoad(image, vec2i(floor(texel)), 0));
     }
-    return sample_straight(texel, item.texels);
+    return sample_straight(texel, texels);
 }
 
-fn border(item: Instance, point: vec2f, pixel: f32) -> vec4f {
-    let outer = aa(rounded_distance(point, item.shape, item.radii), pixel);
+fn border(idx: u32, point: vec2f, pixel: f32) -> vec4f {
+    let shape = items[idx].shape;
+    let r0 = items[idx].radii[0];
+    let r1 = items[idx].radii[1];
+    let outer = aa(rounded_distance(point, shape, r0, r1), pixel);
+    let inner_rect = items[idx].inner;
     var inner = 0.0;
-    if all(item.inner.zw > vec2f(0.0)) {
-        inner = aa(rounded_distance(point, item.inner, item.inner_radii), pixel);
+    if all(inner_rect.zw > vec2f(0.0)) {
+        inner = aa(rounded_distance(point, inner_rect, items[idx].inner_radii[0], items[idx].inner_radii[1]), pixel);
     }
-    let p = point - item.shape.xy;
-    let edges = vec4f(p.y, item.shape.z - p.x, item.shape.w - p.y, p.x);
+    let p = point - shape.xy;
+    let e0 = p.y;
+    let e1 = shape.z - p.x;
+    let e2 = shape.w - p.y;
+    let e3 = p.x;
+    let params = items[idx].params;
+    let extra = items[idx].extra;
+
     var side = 0u;
     var best = 1e15;
-    for (var i = 0u; i < 4u; i++) {
-        if item.params[i] > 0.0 && edges[i] / item.params[i] < best {
-            side = i;
-            best = edges[i] / item.params[i];
-        }
+    var width_raw = params.x;
+    var edge_dist = e0;
+    var style = u32(extra.x);
+    if params.x > 0.0 && e0 / params.x < best {
+        best = e0 / params.x;
+        side = 0u;
+        width_raw = params.x;
+        edge_dist = e0;
+        style = u32(extra.x);
     }
-    let width = max(item.params[side], 1e-5);
+    if params.y > 0.0 && e1 / params.y < best {
+        best = e1 / params.y;
+        side = 1u;
+        width_raw = params.y;
+        edge_dist = e1;
+        style = u32(extra.y);
+    }
+    if params.z > 0.0 && e2 / params.z < best {
+        best = e2 / params.z;
+        side = 2u;
+        width_raw = params.z;
+        edge_dist = e2;
+        style = u32(extra.z);
+    }
+    if params.w > 0.0 && e3 / params.w < best {
+        side = 3u;
+        width_raw = params.w;
+        edge_dist = e3;
+        style = u32(extra.w);
+    }
+
+    let width = max(width_raw, 1e-5);
     let along = select(p.x, p.y, side == 1u || side == 3u);
-    let side_length = select(item.shape.z, item.shape.w, side == 1u || side == 3u);
-    let style = u32(item.extra[side]);
+    let side_length = select(shape.z, shape.w, side == 1u || side == 3u);
     var impact = 1.0;
-    var color = item.colors[side];
+    var color: vec4f;
+    switch side {
+        case 1u: { color = items[idx].colors[1]; }
+        case 2u: { color = items[idx].colors[2]; }
+        case 3u: { color = items[idx].colors[3]; }
+        default: { color = items[idx].colors[0]; }
+    }
     switch style {
         case 0u, 1u: { impact = 0.0; }
         case 3u, 4u: {
-            let uniform_square = all(item.params == vec4f(width)) &&
-                all(item.extra == vec4f(f32(style))) &&
-                all(item.radii[0] == vec4f(0.0)) && all(item.radii[1] == vec4f(0.0));
+            let uniform_square = all(params == vec4f(width)) &&
+                all(extra == vec4f(f32(style))) &&
+                all(r0 == vec4f(0.0)) && all(r1 == vec4f(0.0));
             if uniform_square {
                 if style == 3u {
                     // Center one dot in each corner and space the in-between dots evenly.
@@ -228,7 +296,7 @@ fn border(item: Instance, point: vec2f, pixel: f32) -> vec4f {
                     let step = max(span / count, 1e-5);
                     let travel = along - width * 0.5;
                     let center = clamp(round(travel / step), 0.0, count) * step;
-                    let distance = length(vec2f(travel - center, edges[side] - width * 0.5));
+                    let distance = length(vec2f(travel - center, edge_dist - width * 0.5));
                     impact = aa(distance - width * 0.5, pixel);
                 } else {
                     // Fit full dashes into the side with an equal gap between each pair.
@@ -249,7 +317,7 @@ fn border(item: Instance, point: vec2f, pixel: f32) -> vec4f {
                 let period = max(side_length / periods, 1e-5);
                 let travel = abs(fract(along / period + 0.5) - 0.5) * period;
                 if style == 3u {
-                    let distance = length(vec2f(travel, edges[side] - width * 0.5));
+                    let distance = length(vec2f(travel, edge_dist - width * 0.5));
                     impact = aa(distance - width * 0.5, pixel);
                 } else {
                     impact = aa(travel - period * 0.25, pixel);
@@ -258,7 +326,7 @@ fn border(item: Instance, point: vec2f, pixel: f32) -> vec4f {
         }
         case 5u: {
             if width >= 3.0 * pixel {
-                impact = max(aa(edges[side] - width / 3.0, pixel), aa(2.0 * width / 3.0 - edges[side], pixel));
+                impact = max(aa(edge_dist - width / 3.0, pixel), aa(2.0 * width / 3.0 - edge_dist, pixel));
             }
         }
         case 6u, 7u: {
@@ -268,34 +336,44 @@ fn border(item: Instance, point: vec2f, pixel: f32) -> vec4f {
             // half a pixel of the CSS width.
             let odd = select(0.0, 1.0, side == 0u || side == 3u);
             let split = floor((floor(width + 0.5) + odd) * 0.5);
-            let inner_colors = array(item.texels, item.sample_rect, item.tile, item.period);
-            color = mix(color, inner_colors[side], aa(split - edges[side], pixel));
+            var inner_color: vec4f;
+            switch side {
+                case 1u: { inner_color = items[idx].sample_rect; }
+                case 2u: { inner_color = items[idx].tile; }
+                case 3u: { inner_color = items[idx].period; }
+                default: { inner_color = items[idx].texels; }
+            }
+            color = mix(color, inner_color, aa(split - edge_dist, pixel));
         }
         default: {}
     }
     return premul(color) * (max(outer - inner, 0.0) * impact);
 }
 
+fn edge_eval(point: vec2f, p0: vec2f, p1: vec2f, winding: f32) -> vec2f {
+    let edge = p1 - p0;
+    let offset = point - p0;
+    let away = offset - edge * clamp(dot(offset, edge) / max(dot(edge, edge), 1e-10), 0.0, 1.0);
+    return vec2f(dot(away, away), winding * (offset.x * edge.y - offset.y * edge.x));
+}
+
 // The signed distance to a triangle, negative inside.
 fn triangle_distance(point: vec2f, a: vec2f, b: vec2f, c: vec2f) -> f32 {
-    let corners = array(a, b, c);
     let winding = sign((b.x - a.x) * (a.y - c.y) - (b.y - a.y) * (a.x - c.x));
-    var nearest = 1e15;
-    var side = 1e15;
-    for (var i = 0u; i < 3u; i++) {
-        let edge = corners[(i + 1u) % 3u] - corners[i];
-        let offset = point - corners[i];
-        let away = offset - edge * clamp(dot(offset, edge) / max(dot(edge, edge), 1e-10), 0.0, 1.0);
-        nearest = min(nearest, dot(away, away));
-        side = min(side, winding * (offset.x * edge.y - offset.y * edge.x));
-    }
+    let e0 = edge_eval(point, a, b, winding);
+    let e1 = edge_eval(point, b, c, winding);
+    let e2 = edge_eval(point, c, a, winding);
+    let nearest = min(e0.x, min(e1.x, e2.x));
+    let side = min(e0.y, min(e1.y, e2.y));
     return -sqrt(nearest) * select(-1.0, 1.0, side > 0.0);
 }
 
-fn arrow(item: Instance, point: vec2f, pixel: f32) -> vec4f {
-    let distance = triangle_distance(point, item.params.xy, item.params.zw, item.extra.xy);
-    let button = aa(rounded_distance(point, item.shape, item.radii), pixel);
-    return premul(item.colors[0]) * (aa(distance - item.extra.z, pixel) * button);
+fn arrow(idx: u32, point: vec2f, pixel: f32) -> vec4f {
+    let params = items[idx].params;
+    let extra = items[idx].extra;
+    let distance = triangle_distance(point, params.xy, params.zw, extra.xy);
+    let button = aa(rounded_distance(point, items[idx].shape, items[idx].radii[0], items[idx].radii[1]), pixel);
+    return premul(items[idx].colors[0]) * (aa(distance - extra.z, pixel) * button);
 }
 
 fn normal_cdf(x: f32) -> f32 {
@@ -320,16 +398,17 @@ fn blur_box(rect: vec4f, point: vec2f, distance: f32, sigma: f32) -> f32 {
     return x * y * corner;
 }
 
-fn shadow(item: Instance, point: vec2f, pixel: f32) -> vec4f {
-    let original = aa(rounded_distance(point, item.inner, item.inner_radii), pixel);
-    let distance = rounded_distance(point, item.shape, item.radii);
-    let sigma = item.params.x;
+fn shadow(idx: u32, point: vec2f, pixel: f32) -> vec4f {
+    let original = aa(rounded_distance(point, items[idx].inner, items[idx].inner_radii[0], items[idx].inner_radii[1]), pixel);
+    let shape = items[idx].shape;
+    let distance = rounded_distance(point, shape, items[idx].radii[0], items[idx].radii[1]);
+    let sigma = items[idx].params.x;
     var blurred = aa(distance, pixel);
     if sigma > 0.0 {
-        blurred = blur_box(item.shape, point, distance, sigma);
+        blurred = blur_box(shape, point, distance, sigma);
     }
-    let amount = select(blurred * (1.0 - original), (1.0 - blurred) * original, item.flags.w != 0u);
-    return premul(item.colors[0]) * amount;
+    let amount = select(blurred * (1.0 - original), (1.0 - blurred) * original, items[idx].flags.w != 0u);
+    return premul(items[idx].colors[0]) * amount;
 }
 
 // The angle of `delta` clockwise from 12 o'clock, in turns. GPU atan2 is not
@@ -350,62 +429,76 @@ fn conic_turns(delta: vec2f) -> f32 {
     return angle / 6.28318530718;
 }
 
-fn gradient(item: Instance, point: vec2f, pixel: f32) -> vec4f {
+fn gradient(idx: u32, point: vec2f, pixel: f32) -> vec4f {
     var local = point;
-    if item.period.z != 0.0 {
-        local = tile_point(item, point);
-        if !inside_tile(item, local) { return vec4f(0.0); }
+    if items[idx].period.z != 0.0 {
+        let tile_rect = items[idx].tile;
+        local = tile_point(tile_rect, items[idx].period.xy, point);
+        if !inside_tile(tile_rect, local) { return vec4f(0.0); }
     }
-    let delta = local - item.params.xy;
+    let params = items[idx].params;
+    let delta = local - params.xy;
+    let flags_w = items[idx].flags.w;
     var t: f32;
-    switch item.flags.w & 3u {
-        case 1u: { t = length(delta / max(item.params.zw, vec2f(1e-5))); }
-        case 2u: { t = fract(conic_turns(delta) - item.params.z / 6.28318530718); }
+    switch flags_w & 3u {
+        case 1u: { t = length(delta / max(params.zw, vec2f(1e-5))); }
+        case 2u: { t = fract(conic_turns(delta) - params.z / 6.28318530718); }
         default: {
-            let direction = item.params.zw - item.params.xy;
+            let direction = params.zw - params.xy;
             t = dot(delta, direction) / max(dot(direction, direction), 1e-10);
         }
     }
-    let span = item.extra.y;
-    t = select(1.0, (t - item.extra.x) / max(span, 1e-10), span > 0.0);
-    if (item.flags.w & 4u) != 0u && span > 0.0 { t = fract(t); }
-    var along = clamp(t, 0.0, 1.0) * (item.texels.z - 1.0);
+    let extra = items[idx].extra;
+    let span = extra.y;
+    t = select(1.0, (t - extra.x) / max(span, 1e-10), span > 0.0);
+    if (flags_w & 4u) != 0u && span > 0.0 { t = fract(t); }
+    let texels = items[idx].texels;
+    var along = clamp(t, 0.0, 1.0) * (texels.z - 1.0);
     // A CSS gradient's ramp holds the gradient sampled once per texel. Read
     // the first texel at or past the pixel's position instead of blending
     // two, as Chromium evaluates the gradient at each pixel center: a pixel
     // center exactly on a hard stop then takes the color after the stop
     // rather than a blend of both sides.
-    if (item.flags.w & 8u) != 0u { along = ceil(along); }
-    let texel = item.texels.xy + vec2f(0.5 + along, 0.5);
+    if (flags_w & 8u) != 0u { along = ceil(along); }
+    let texel = texels.xy + vec2f(0.5 + along, 0.5);
     let color = textureSampleLevel(image, linear_sampler, texel / vec2f(textureDimensions(image)), 0.0);
-    return color * aa(rounded_distance(point, item.shape, item.radii), pixel);
+    return color * aa(rounded_distance(point, items[idx].shape, items[idx].radii[0], items[idx].radii[1]), pixel);
 }
 
 fn shade(in: Vertex) -> vec4f {
-    let item = items[in.index];
+    let idx = in.index;
+    let flags = items[idx].flags;
     // The same device pixel must have the same coverage in the full scene
     // and in every cropped viewport. Triangle varying interpolation can
     // round differently when the viewport changes.
     let root = vec3f((in.position.xy + viewport.origin) / viewport.scale, 1.0);
-    let inverse = transforms[item.flags.x].inverse;
-    let w = dot(inverse[2].xyz, root);
+    let inv2 = transforms[flags.x].inverse[2];
+    let w = dot(inv2.xyz, root);
     if w <= 0.0 { return vec4f(0.0); }
-    let local = vec2f(dot(inverse[0].xyz, root), dot(inverse[1].xyz, root)) / w;
-    let pixel = local_pixel(inverse, local, w);
-    let clip = clip_amount(item.flags.y, item.clip_stop.x, root);
+    let inv0 = transforms[flags.x].inverse[0];
+    let inv1 = transforms[flags.x].inverse[1];
+    let local = vec2f(dot(inv0.xyz, root), dot(inv1.xyz, root)) / w;
+    let pixel = local_pixel(inv0, inv1, inv2, local, w);
+    let clip = clip_amount(flags.y, items[idx].clip_stop.x, root);
+    if clip <= 0.0 { return vec4f(0.0); }
     var color: vec4f;
-    switch item.flags.z {
-        case 1u: { color = border(item, local, pixel); }
-        case 2u: { color = shadow(item, local, pixel); }
-        case 3u: { color = gradient(item, local, pixel); }
-        case 4u: { color = sample_image(item, local, pixel); }
+    switch flags.z {
+        case 1u: { color = border(idx, local, pixel); }
+        case 2u: { color = shadow(idx, local, pixel); }
+        case 3u: { color = gradient(idx, local, pixel); }
+        case 4u: { color = sample_image(idx, local, pixel); }
         case 5u: {
-            let coverage = text_coverage(sample_image(item, local, pixel).r, item.colors[0].rgb);
-            color = premul(item.colors[0]) * coverage;
+            let rgb = items[idx].colors[0].rgb;
+            let coverage = text_coverage(sample_image(idx, local, pixel).r, rgb);
+            color = premul(items[idx].colors[0]) * coverage;
         }
-        case 6u: { color = sample_path(item, local); }
-        case 7u: { color = arrow(item, local, pixel); }
-        default: { color = premul(item.colors[0]) * aa(rounded_distance(local, item.shape, item.radii), pixel); }
+        case 6u: { color = sample_path(idx, local); }
+        case 7u: { color = arrow(idx, local, pixel); }
+        default: {
+            let shape = items[idx].shape;
+            let dist = rounded_distance(local, shape, items[idx].radii[0], items[idx].radii[1]);
+            color = premul(items[idx].colors[0]) * aa(dist, pixel);
+        }
     }
     return color * clip;
 }

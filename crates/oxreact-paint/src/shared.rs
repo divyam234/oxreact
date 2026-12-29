@@ -434,6 +434,10 @@ fn content(
             id: *id,
             bitmap_size: *bitmap_size,
         },
+        css::FragmentContent::Video { id, video_size } => input::FragmentContent::Video {
+            id: *id,
+            video_size: *video_size,
+        },
         css::FragmentContent::Image {
             key,
             intrinsic_size,

@@ -247,6 +247,7 @@ pub enum FragmentContent {
     Text(Box<[PositionedRun]>),
     Image { key: ImageKey, intrinsic_size: Size },
     Canvas { id: NodeId, bitmap_size: [u32; 2] },
+    Video { id: NodeId, video_size: [u32; 2] },
     Svg(Arc<SvgGeometry>),
 }
 

@@ -267,6 +267,14 @@ impl Paths {
             .map(|rect| rect.max.y as u32)
             .max()
             .unwrap();
+        if super::gpu_trace_enabled() {
+            eprintln!(
+                "oxreact-gpu-trace paths jobs={} atlas={}x{}",
+                jobs.len(),
+                width,
+                height
+            );
+        }
         let atlas = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("oxreact Vello path atlas"),
             size: extent(width, height),
@@ -318,6 +326,17 @@ impl Paths {
                 antialiasing_method: vello::AaConfig::Area,
             },
         )?;
+        if super::gpu_trace_enabled() {
+            let t = std::time::Instant::now();
+            device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })?;
+            eprintln!(
+                "oxreact-gpu-trace paths.gpu_done elapsed_ms={:.2}",
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         Ok(paths)
     }
 }

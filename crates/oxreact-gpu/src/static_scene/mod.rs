@@ -12,7 +12,17 @@ mod paths;
 mod resources;
 mod tiles;
 
-use std::{collections::HashSet, fmt, sync::mpsc, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt,
+    sync::{OnceLock, mpsc},
+    time::{Duration, Instant},
+};
+
+pub(super) fn gpu_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OXREACT_GPU_TRACE").as_deref() == Ok("1"))
+}
 
 use oxreact_paint::{
     CommittedFrame, DRAG_IMAGE_ALPHA, DragOverlay, EffectId, EffectNode, world_transforms,
@@ -397,8 +407,25 @@ impl StaticRenderer {
 
     /// Render into an sRGB-encoded, premultiplied RGBA8 target.
     pub fn render(&mut self, frame: &CommittedFrame) -> Result<wgpu::Texture, Error> {
+        let trace = gpu_trace_enabled();
         let [width, height] = frame.viewport.device;
         let scale = frame.viewport.scale as f32;
+        if trace {
+            let effects = &frame.frame.property_trees.effects;
+            let backdrops = effects.iter().filter(|e| !e.backdrop.is_empty()).count();
+            let filters = effects.iter().filter(|e| !e.filters.is_empty()).count();
+            eprintln!(
+                "oxreact-gpu-trace render start frame={} size={}x{} scale={} items={} effects={} backdrops={} filters={}",
+                frame.id.0,
+                width,
+                height,
+                scale,
+                frame.frame.display_list.len(),
+                effects.len(),
+                backdrops,
+                filters
+            );
+        }
         let data = self.prepare(frame)?;
         let overlay = self.prepare_drag_overlay(frame)?;
         let size = [width, height];
@@ -419,13 +446,40 @@ impl StaticRenderer {
                 size,
                 scale,
             };
+            let t_group = trace.then(Instant::now);
+            if trace {
+                eprintln!(
+                    "oxreact-gpu-trace passes.group start frame={} instances={} batches={}",
+                    frame.id.0,
+                    data.instances.len(),
+                    data.batches.len()
+                );
+            }
             passes.group(EffectId(0), &target, &data.batches);
+            if let Some(t) = t_group {
+                eprintln!(
+                    "oxreact-gpu-trace passes.group end frame={} elapsed_ms={:.2}",
+                    frame.id.0,
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+            }
         }
         if let Some((drag_target, origin, area)) = overlay {
             self.composite_drag_overlay(&mut encoder, &target, &drag_target, origin, area);
         }
         self.draw_debug_overlays(&mut encoder, &target, frame)?;
+        let t_submit = trace.then(Instant::now);
+        if trace {
+            eprintln!("oxreact-gpu-trace submit_frame start frame={}", frame.id.0);
+        }
         self.submit_frame(encoder)?;
+        if let Some(t) = t_submit {
+            eprintln!(
+                "oxreact-gpu-trace submit_frame end frame={} elapsed_ms={:.2}",
+                frame.id.0,
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         Ok(target.texture)
     }
 
@@ -659,6 +713,30 @@ impl StaticRenderer {
     /// device runs out of memory. If the wait fails, the previous frame stays
     /// in flight, so the next frame waits for it again.
     fn submit_frame(&mut self, encoder: wgpu::CommandEncoder) -> Result<(), Error> {
+        if gpu_trace_enabled() {
+            let t_prev = Instant::now();
+            if let Some(previous) = &self.in_flight {
+                self.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(previous.clone()),
+                    timeout: Some(self.submission_timeout()),
+                })?;
+            }
+            let poll_prev_ms = t_prev.elapsed().as_secs_f64() * 1000.0;
+            let t_sub = Instant::now();
+            let idx = self.queue.submit([encoder.finish()]);
+            let submit_ms = t_sub.elapsed().as_secs_f64() * 1000.0;
+            let t_cur = Instant::now();
+            self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(idx.clone()),
+                timeout: Some(self.submission_timeout()),
+            })?;
+            let poll_cur_ms = t_cur.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "oxreact-gpu-trace submit_frame detail poll_prev_ms={poll_prev_ms:.2} submit_ms={submit_ms:.2} poll_cur_ms={poll_cur_ms:.2}"
+            );
+            self.in_flight = Some(idx);
+            return Ok(());
+        }
         if let Some(previous) = &self.in_flight {
             self.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(previous.clone()),
@@ -683,6 +761,13 @@ impl StaticRenderer {
         self.tile_stats
     }
 
+    pub fn set_video_registry(
+        &mut self,
+        registry: std::sync::Arc<oxreact_video::VideoSurfaceRegistry>,
+    ) {
+        self.resources.set_video_registry(registry);
+    }
+
     /// Update the retained 512-pixel tiles and the assembled scene. Effects that
     /// sample across tile edges use the full scene pass.
     pub fn render_cached(&mut self, frame: &CommittedFrame) -> Result<wgpu::Texture, Error> {
@@ -702,7 +787,16 @@ impl StaticRenderer {
             .take()
             .filter(|cache| cache.viewport == viewport)
             .unwrap_or_else(|| TileCache::new(&self.device, viewport, self.supports_view_formats));
-        let updates = cache.updates(frame);
+        let current_video_epoch = self.resources.video_epoch();
+        let has_video = frame.frame.display_list.iter().any(|item| {
+            matches!(
+                &item.primitive,
+                oxreact_paint::Primitive::Image(img)
+                    if matches!(img.source, oxreact_paint::ImageSource::Video { .. })
+            )
+        });
+        let video_changed = has_video && cache.video_epoch != current_video_epoch;
+        let updates = cache.updates_with_video(frame, video_changed);
         self.debug_tiles = if frame
             .debug
             .as_deref()
@@ -786,6 +880,9 @@ impl StaticRenderer {
             stats.reused = updates.len();
         }
         cache.previous = Some(frame.clone());
+        if has_video {
+            cache.video_epoch = current_video_epoch;
+        }
         let cached_scene = cache.scene.clone();
         self.tile_stats = stats;
         self.tiles = Some(cache);
@@ -819,9 +916,14 @@ impl StaticRenderer {
     }
 
     fn prepare(&mut self, frame: &CommittedFrame) -> Result<Prepared, Error> {
+        let trace = gpu_trace_enabled();
         self.validate_frame(frame)?;
         let scale = frame.viewport.scale;
         let matrices = world_transforms(&frame.frame.property_trees);
+        let t_paths = trace.then(Instant::now);
+        if trace {
+            eprintln!("oxreact-gpu-trace paths.prepare start frame={}", frame.id.0);
+        }
         let paths = Paths::prepare(
             &self.device,
             &self.queue,
@@ -831,7 +933,15 @@ impl StaticRenderer {
             scale,
             &matrices,
         )?;
-        Prepared::new(
+        if let Some(t) = t_paths {
+            eprintln!(
+                "oxreact-gpu-trace paths.prepare end frame={} elapsed_ms={:.2}",
+                frame.id.0,
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let t_prep = trace.then(Instant::now);
+        let prepared = Prepared::new(
             &self.device,
             &self.queue,
             &self.resources,
@@ -839,7 +949,18 @@ impl StaticRenderer {
             (&paths, matrices),
             &self.placeholder,
             &mut self.warned_3d,
-        )
+        )?;
+        if let Some(t) = t_prep {
+            eprintln!(
+                "oxreact-gpu-trace prepared.new end frame={} instances={} batches={} masks={} elapsed_ms={:.2}",
+                frame.id.0,
+                prepared.instances.len(),
+                prepared.batches.len(),
+                prepared.masks.len(),
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(prepared)
     }
 
     /// Return top-down RGBA8 with straight alpha and no row padding.
@@ -941,6 +1062,31 @@ impl Target {
             self.texture.as_image_copy(),
             target.texture.as_image_copy(),
             self.texture.size(),
+        );
+        target
+    }
+
+    fn copy_region(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        region: PixelRect,
+    ) -> Self {
+        let size = [region[2], region[3]];
+        let target = Self::new(device, size);
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: region[0],
+                    y: region[1],
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            target.texture.as_image_copy(),
+            extent(region[2], region[3]),
         );
         target
     }
@@ -1313,29 +1459,76 @@ impl Passes<'_> {
 
     fn isolated(&mut self, id: EffectId, parent: &Target, batches: &[Batch]) {
         let effect = &self.nodes[id.0 as usize];
+        if effect.opacity <= 0.0 {
+            return;
+        }
         let masks = self.masks[id.0 as usize];
-        if let Some(index) = masks.backdrop {
-            let original = parent.copy(self.device, self.encoder, self.size);
-            let filtered = self
-                .effects
-                .filter(
-                    self.device,
-                    self.encoder,
-                    original.clone(),
-                    self.size,
-                    self.scale,
-                    true,
-                )
-                .apply(&effect.backdrop);
-            let mask = self.mask(index, [0, 0, self.size[0], self.size[1]]);
-            self.effects.draw(
-                self.device,
-                self.encoder,
-                parent,
-                [&filtered.view, &original.view, &mask.view],
-                Params::backdrop(effect.opacity),
-                false,
+        let will_fast_path = effect.filters.is_empty()
+            && effect.blend == BlendMode::Normal
+            && effect.opacity >= 1.0
+            && masks.composite.is_none();
+        if gpu_trace_enabled() {
+            eprintln!(
+                "oxreact-gpu-trace isolated id={} op={:.2} bd={} flt={} blend={:?} comp_mask={} bd_scissor={:?} fast={}",
+                id.0,
+                effect.opacity,
+                effect.backdrop.len(),
+                effect.filters.len(),
+                effect.blend,
+                masks.composite.is_some(),
+                masks.backdrop_scissor,
+                will_fast_path
             );
+        }
+        if let Some(index) = masks.backdrop {
+            let area = masks.backdrop_scissor;
+            if area[2] > 0 && area[3] > 0 {
+                let max_sigma = effect.backdrop.iter().fold(0.0f32, |acc, f| match *f {
+                    oxreact_paint::Filter::Blur(s) => acc.max(s),
+                    oxreact_paint::Filter::DropShadow(s)
+                    | oxreact_paint::Filter::TextShadow(s) => acc.max(s.blur),
+                    _ => acc,
+                });
+                let pad = ((max_sigma * self.scale * 3.0).ceil() as u32).min(128);
+                let x0 = area[0].saturating_sub(pad);
+                let y0 = area[1].saturating_sub(pad);
+                let x1 = area[0]
+                    .saturating_add(area[2])
+                    .saturating_add(pad)
+                    .min(self.size[0]);
+                let y1 = area[1]
+                    .saturating_add(area[3])
+                    .saturating_add(pad)
+                    .min(self.size[1]);
+                let crop = [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)];
+                if crop[2] > 0 && crop[3] > 0 {
+                    let original = parent.copy_region(self.device, self.encoder, crop);
+                    let filtered = self
+                        .effects
+                        .filter(
+                            self.device,
+                            self.encoder,
+                            original.clone(),
+                            [crop[2], crop[3]],
+                            self.scale,
+                            true,
+                        )
+                        .apply(&effect.backdrop);
+                    let mask = self.mask(index, area);
+                    self.effects.draw_replace_in(
+                        self.device,
+                        self.encoder,
+                        parent,
+                        [&filtered.view, &original.view, &mask.view],
+                        Params::backdrop_at(effect.opacity, [crop[0], crop[1]]),
+                        area,
+                    );
+                }
+            }
+        }
+        if will_fast_path {
+            self.group(id, parent, batches);
+            return;
         }
         let group = Target::new(self.device, self.size);
         drop(group.pass(self.encoder, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));

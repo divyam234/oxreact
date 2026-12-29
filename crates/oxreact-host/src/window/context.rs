@@ -408,6 +408,7 @@ mod tests {
                 resources,
                 host_requests: mpsc::channel().0,
                 canvas: None,
+                video_registry: None,
                 native: None,
                 updater: false,
                 tap: None,

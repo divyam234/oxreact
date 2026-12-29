@@ -179,7 +179,8 @@ impl Document {
                     | Opcode::AdoptSheet
                     | Opcode::DocumentSelection
                     | Opcode::FontFace
-                    | Opcode::CanvasSize => ax.pending = true,
+                    | Opcode::CanvasSize
+                    | Opcode::VideoSize => ax.pending = true,
                     _ => {
                         ax.rebuild_scope = true;
                         ax.pending = true;
@@ -473,6 +474,7 @@ impl Changes<'_> {
                         image_generation: 0,
                         blob_image_unavailable: false,
                         canvas_size: None,
+                        video_size: None,
                     })),
                 )
             }
@@ -702,6 +704,19 @@ impl Changes<'_> {
                     self.element_mut(id)?.canvas_size = Some([b, c]);
                 }
                 Ok(())
+            }
+            Opcode::VideoSize => {
+                let element = self
+                    .node(id)?
+                    .element()
+                    .ok_or(ReplayError::InvalidNode(id))?;
+                if element.namespace != ns!(html)
+                    || element.name != markup5ever::local_name!("video")
+                {
+                    return Err(invalid);
+                }
+                self.element_mut(id)?.video_size = Some([b, c]);
+                self.mark_dirty(id)
             }
             Opcode::FontFace if a != 0 => Ok(()),
             Opcode::AttachShadow if c == 0 => {

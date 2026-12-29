@@ -26,6 +26,7 @@ pub(super) struct TileCache {
     pub tiles: Vec<Tile>,
     pub previous: Option<CommittedFrame>,
     pub viewport: Viewport,
+    pub video_epoch: u64,
 }
 
 pub(super) struct Tile {
@@ -64,13 +65,52 @@ impl TileCache {
             tiles,
             previous: None,
             viewport,
+            video_epoch: 0,
         }
     }
 
+    #[allow(dead_code)]
     pub fn updates(&self, frame: &CommittedFrame) -> Vec<Update> {
+        self.updates_with_video(frame, false)
+    }
+
+    pub fn updates_with_video(&self, frame: &CommittedFrame, video_changed: bool) -> Vec<Update> {
         let Some(old) = &self.previous else {
             return vec![Update::Rasterize; self.tiles.len()];
         };
+        if video_changed {
+            let worlds = world_transforms(&frame.frame.property_trees);
+            let video_rects: Vec<PixelRect> = frame
+                .frame
+                .display_list
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        &item.primitive,
+                        Primitive::Image(img)
+                            if matches!(img.source, oxreact_paint::ImageSource::Video { .. })
+                    )
+                })
+                .filter_map(|item| {
+                    let world = *worlds.get(item.properties.transform.0 as usize)?;
+                    let projected = project_bounds(item.bounds, world)?;
+                    pixel_bounds(projected, frame.viewport, false)
+                })
+                .collect();
+            if !video_rects.is_empty() {
+                let mut updates = self.updates_with_video(frame, false);
+                for (tile, update) in self.tiles.iter().zip(&mut updates) {
+                    if *update == Update::Keep
+                        && video_rects
+                            .iter()
+                            .any(|r| intersection(tile.area, *r).is_some())
+                    {
+                        *update = Update::Rasterize;
+                    }
+                }
+                return updates;
+            }
+        }
         let a = &old.frame;
         let b = &frame.frame;
         if a.resource_updates != b.resource_updates {

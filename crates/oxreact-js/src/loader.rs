@@ -61,6 +61,7 @@ pub struct ScriptSources {
     module_cache: bool,
     pub(crate) blobs: crate::BlobRegistry,
     pub(crate) canvas: Option<Box<dyn crate::CanvasBackend>>,
+    pub(crate) video_registry: Option<Arc<oxreact_video::VideoSurfaceRegistry>>,
     pub(crate) host_requests: Option<std::sync::mpsc::Sender<oxreact_types::host::HostRequest>>,
     /// Whether the pack configures an application updater, so the page may see `updater`.
     pub(crate) updater: bool,
@@ -105,6 +106,7 @@ impl ScriptSources {
             module_cache: true,
             blobs: Default::default(),
             canvas: None,
+            video_registry: None,
             host_requests: None,
             updater: false,
             storage_root: None,
@@ -125,6 +127,15 @@ impl ScriptSources {
     /// Record every journal flush and frame of the top-level document to `tap`.
     pub fn with_journal_tap(mut self, tap: Arc<dyn oxreact_journal::JournalTap>) -> Self {
         self.journal_tap = Some(tap);
+        self
+    }
+
+    /// Expose the window's native `libmpv` video surface registry to `<video>`/`<audio>`.
+    pub fn with_video_registry(
+        mut self,
+        registry: Arc<oxreact_video::VideoSurfaceRegistry>,
+    ) -> Self {
+        self.video_registry = Some(registry);
         self
     }
 
@@ -252,6 +263,7 @@ impl From<SharedSources> for ScriptSources {
             module_cache: false,
             blobs: shared.blobs,
             canvas: None,
+            video_registry: None,
             host_requests: None,
             updater: false,
             storage_root: None,

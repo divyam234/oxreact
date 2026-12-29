@@ -89,6 +89,13 @@ impl CanvasVersion {
 /// submission.
 const BELT_CHUNK: u64 = 1024 * 1024;
 
+struct VideoTextureEntry {
+    generation: u64,
+    size: [u32; 2],
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 pub(super) struct Resources {
     watermark: ResourceSeq,
     floor: ResourceSeq,
@@ -99,6 +106,8 @@ pub(super) struct Resources {
     canvas_budget: u64,
     pub lost_canvases: RefCell<std::collections::BTreeSet<oxreact_types::DocumentNode>>,
     canvas_states: HashMap<(DocumentId, NodeId), oxreact_canvas::Context>,
+    video_registry: Option<Arc<oxreact_video::VideoSurfaceRegistry>>,
+    video_textures: RefCell<HashMap<(DocumentId, NodeId), VideoTextureEntry>>,
     pages: Vec<Option<Page>>,
     belt: StagingBelt,
 }
@@ -143,6 +152,8 @@ impl Resources {
             canvas_budget: super::tiles::TEXTURE_BUDGET,
             lost_canvases: Default::default(),
             canvas_states: HashMap::new(),
+            video_registry: None,
+            video_textures: RefCell::new(HashMap::new()),
             pages: Vec::new(),
             belt: StagingBelt::new(device.clone(), BELT_CHUNK),
         }
@@ -150,6 +161,70 @@ impl Resources {
 
     pub fn watermark(&self) -> ResourceSeq {
         self.watermark
+    }
+
+    pub fn set_video_registry(&mut self, registry: Arc<oxreact_video::VideoSurfaceRegistry>) {
+        self.video_registry = Some(registry);
+        self.video_textures.borrow_mut().clear();
+    }
+
+    pub fn video_epoch(&self) -> u64 {
+        self.video_registry.as_ref().map_or(0, |r| r.epoch())
+    }
+
+    pub fn video_placement(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        document: DocumentId,
+        id: NodeId,
+    ) -> Option<Placement> {
+        let registry = self.video_registry.as_ref()?;
+        let Some(snapshot) = registry.frame_snapshot(document, id) else {
+            self.video_textures.borrow_mut().remove(&(document, id));
+            return None;
+        };
+        let [w, h] = snapshot.size;
+        if w == 0 || h == 0 || snapshot.stride < w * 4 {
+            return None;
+        }
+        let mut cache = self.video_textures.borrow_mut();
+        let needs_alloc = cache
+            .get(&(document, id))
+            .is_none_or(|entry| entry.size != [w, h]);
+        if needs_alloc {
+            let tex = texture(device, [w, h], crate::SCENE_FORMAT);
+            let view = tex.create_view(&Default::default());
+            cache.insert(
+                (document, id),
+                VideoTextureEntry {
+                    generation: u64::MAX,
+                    size: [w, h],
+                    texture: tex,
+                    view,
+                },
+            );
+        }
+        let entry = cache.get_mut(&(document, id))?;
+        if entry.generation != snapshot.generation {
+            queue.write_texture(
+                entry.texture.as_image_copy(),
+                &snapshot.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(snapshot.stride),
+                    rows_per_image: Some(h),
+                },
+                extent(w, h),
+            );
+            entry.generation = snapshot.generation;
+        }
+        Some(Placement {
+            texture: entry.texture.clone(),
+            view: entry.view.clone(),
+            rect: [0, 0, w, h],
+            slot: None,
+        })
     }
 
     pub fn texture_bytes(&self) -> u64 {

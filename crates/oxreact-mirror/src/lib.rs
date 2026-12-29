@@ -191,6 +191,7 @@ struct Element {
     image_generation: u32,
     blob_image_unavailable: bool,
     canvas_size: Option<[u32; 2]>,
+    video_size: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -546,6 +547,32 @@ impl Document {
         }
         let element = self.node(id)?.element()?;
         Some(element.canvas_size.unwrap_or_else(|| {
+            let dimension = |name, fallback| {
+                let digits = element
+                    .attr(&ns!(), &name)
+                    .map(|attr| {
+                        attr.scalar
+                            .trim_start_matches([' ', '\t', '\n', '\r', '\x0c'])
+                    })
+                    .unwrap_or_default();
+                let digits = digits.strip_prefix('+').unwrap_or(digits);
+                let end = digits.bytes().take_while(u8::is_ascii_digit).count();
+                digits[..end].parse::<i32>().map_or(fallback, |n| n as u32)
+            };
+            [
+                dimension(markup5ever::local_name!("width"), 300),
+                dimension(markup5ever::local_name!("height"), 150),
+            ]
+        }))
+    }
+
+    /// Video intrinsic dimensions from the VideoSize record or initial HTML.
+    pub fn video_size(&self, id: NodeId) -> Option<[u32; 2]> {
+        if self.html_element(id) != Some("video") {
+            return None;
+        }
+        let element = self.node(id)?.element()?;
+        Some(element.video_size.unwrap_or_else(|| {
             let dimension = |name, fallback| {
                 let digits = element
                     .attr(&ns!(), &name)

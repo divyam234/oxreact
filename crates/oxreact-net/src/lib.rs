@@ -21,6 +21,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default)]
 pub struct Allowlist {
+    allow_all: bool,
     hosts: Vec<(Url, Option<u16>)>,
     origins: Vec<Url>,
     dev: Option<Url>,
@@ -33,6 +34,10 @@ impl Allowlist {
             ..Self::default()
         };
         for entry in entries {
+            if entry == "*" {
+                policy.allow_all = true;
+                continue;
+            }
             if entry.contains("://") {
                 if let Ok(url) = Url::parse(entry)
                     && valid(&url)
@@ -62,7 +67,8 @@ impl Allowlist {
 
     pub fn permits(&self, url: &Url) -> bool {
         valid(url)
-            && (self.hosts.iter().any(|(host, port)| {
+            && (self.allow_all
+                || self.hosts.iter().any(|(host, port)| {
                 host.host() == url.host()
                     && port.is_none_or(|port| url.port_or_known_default() == Some(port))
             }) || self
@@ -501,6 +507,29 @@ mod tests {
             "ws://localhost:5174",
             "http://user@api.acme.dev/",
             "ftp://api.acme.dev/file",
+        ] {
+            assert!(!policy.permits(&Url::parse(denied).unwrap()), "{denied}");
+        }
+    }
+
+    #[test]
+    fn wildcard_allowlist_permits_valid_http_and_ws_only() {
+        let policy = Allowlist::new(&["*".into()], None);
+        for allowed in [
+            "http://127.0.0.1:8096/api/v1/home",
+            "https://image.tmdb.org/t/p/original/poster.jpg",
+            "http://nas.local:8096/stream/events",
+            "ws://media.internal:8096/ws",
+            "wss://example.com/socket",
+        ] {
+            assert!(policy.permits(&Url::parse(allowed).unwrap()), "{allowed}");
+        }
+        for denied in [
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+            "http://user:pass@example.com/",
+            "javascript:alert(1)",
+            "data:text/plain,hi",
         ] {
             assert!(!policy.permits(&Url::parse(denied).unwrap()), "{denied}");
         }

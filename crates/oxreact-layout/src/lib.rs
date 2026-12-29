@@ -270,6 +270,7 @@ enum Replacement {
     IFrame,
     Image(Image),
     Canvas([u32; 2]),
+    Video([u32; 2]),
     BrokenImage,
     EmptyImage,
     Svg,

@@ -301,7 +301,7 @@ impl BatchDecoder {
             SheetDelete => {
                 node(a)?;
             }
-            ScrollTo | CanvasSize => {
+            ScrollTo | CanvasSize | VideoSize => {
                 node(a)?;
             }
             Focus => {

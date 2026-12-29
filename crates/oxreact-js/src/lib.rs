@@ -41,6 +41,7 @@ mod rejections;
 mod scroll;
 mod shutdown;
 mod storage;
+mod video;
 mod wasm;
 mod windows;
 mod worker;

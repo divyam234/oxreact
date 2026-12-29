@@ -316,6 +316,7 @@ pub struct Gradient {
 pub enum ImageSource {
     Decoded(ImageKey),
     Canvas { id: NodeId, version: ResourceSeq },
+    Video { id: NodeId },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -874,6 +875,15 @@ impl<'a, 'tree> ItemBuilder<'a, 'tree> {
                     Size {
                         width: bitmap_size[0] as f32,
                         height: bitmap_size[1] as f32,
+                    },
+                );
+            }
+            FragmentContent::Video { id, video_size } => {
+                self.replaced(
+                    ImageSource::Video { id: *id },
+                    Size {
+                        width: video_size[0] as f32,
+                        height: video_size[1] as f32,
                     },
                 );
             }

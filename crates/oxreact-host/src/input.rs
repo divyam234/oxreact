@@ -1060,6 +1060,7 @@ mod tests {
                 resources,
                 host_requests: host_service.sender(),
                 canvas: None,
+                video_registry: None,
                 native: None,
                 updater: false,
                 tap: None,

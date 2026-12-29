@@ -646,6 +646,7 @@ enum Command {
     Screenshot(Capture),
     MemorySample(mpsc::Sender<Reply>),
     ReadCanvas(crate::canvas::ReadCanvas),
+    VideoFrame,
     Committed,
     Stop,
 }
@@ -1803,6 +1804,17 @@ impl Threads {
         let document_thread = Arc::new(Mutex::new(None));
         let (commands, requests) = mpsc::channel();
         let (tasks, document_tasks) = mpsc::channel();
+        let video_registry = Arc::new(oxreact_video::VideoSurfaceRegistry::new(true));
+        {
+            let render_tx = commands.clone();
+            video_registry.set_render_wake(Arc::new(move || {
+                let _ = render_tx.send(Command::VideoFrame);
+            }));
+            let event_tx = tasks.clone();
+            video_registry.set_event_wake(Arc::new(move || {
+                let _ = event_tx.send(DocumentTask::VideoReady);
+            }));
+        }
         let inspector = inspector
             .map(|(service, primary, title)| {
                 let pause = commands.clone();
@@ -1862,6 +1874,7 @@ impl Threads {
         let replies = commands.clone();
         let wake_tasks = tasks.clone();
         let document_shutdown = shutdown.clone();
+        let doc_video_registry = Arc::clone(&video_registry);
         let document = spawn(Worker::Document, proxy, move |_| {
             run_packed(
                 pack,
@@ -1881,6 +1894,7 @@ impl Threads {
                     tap,
                     forced_layout,
                     inspector,
+                    video_registry: Some(doc_video_registry),
                 },
                 DocumentControl {
                     frame_demand: demand,
@@ -1904,6 +1918,7 @@ impl Threads {
             gpu: None,
             surface,
             initial_refresh: refresh_interval(&window),
+            video_registry,
         };
         let render = spawn(Worker::Render, proxy, move |proxy| {
             run_render(
@@ -1964,6 +1979,7 @@ struct RenderServices {
     /// made there. The render thread makes one otherwise.
     surface: Option<WindowSurface>,
     initial_refresh: Duration,
+    video_registry: Arc<oxreact_video::VideoSurfaceRegistry>,
 }
 
 impl Drop for RenderServices {
@@ -2089,6 +2105,7 @@ fn run_render(
         }
     };
     let mut acquire_renderer = |pipeline: &RenderPipeline,
+                                video_registry: &Arc<oxreact_video::VideoSurfaceRegistry>,
                                 size: [u32; 2],
                                 timeline: &mut Timeline|
      -> Result<SharedWindowRenderer, WorkerError> {
@@ -2104,7 +2121,10 @@ fn run_render(
                     },
                 )
                 .map_err(WorkerError::Graphics)?;
-            renderer.with_scene(|scene| timeline.set_adapter(scene.adapter_name()));
+            renderer.with_scene(|scene| {
+                scene.set_video_registry(Arc::clone(video_registry));
+                timeline.set_adapter(scene.adapter_name());
+            });
             match renderer.with_scene(|scene| pipeline.replay_startup_resources(scene)) {
                 Ok(()) => return Ok(renderer),
                 Err(error) => {
@@ -2119,9 +2139,15 @@ fn run_render(
             }
         }
     };
-    let RenderServices { pipeline, gpu, .. } = &mut services;
+    let RenderServices {
+        pipeline,
+        gpu,
+        video_registry,
+        ..
+    } = &mut services;
     *gpu = Some(acquire_renderer(
         pipeline,
+        video_registry,
         first.viewport.device,
         &mut timeline,
     )?);
@@ -2130,6 +2156,7 @@ fn run_render(
     let mut viewport = Some(first.viewport);
     let mut rendered = None;
     let mut rendered_animating = false;
+    let mut rendered_video_epoch: u64 = 0;
     // Whether the surface already shows the scene last rendered.
     let mut on_screen = false;
     let mut presented = false;
@@ -2313,6 +2340,16 @@ fn run_render(
                 .as_mut()
                 .unwrap()
                 .with_scene(|scene| pipeline.read_canvas(scene, request, Some(channel.sender()))),
+            Ok(Command::VideoFrame) => {
+                // Present new video frame on the render thread without waking JS/Stylo/Taffy.
+                if !debugger_paused
+                    && pending.is_none()
+                    && let Some(tick) = last_tick
+                    && !wake_window(proxy, &clock, tick)
+                {
+                    break;
+                }
+            }
             Ok(Command::Committed) => {
                 if !channel.committed() {
                     break;
@@ -2388,6 +2425,7 @@ fn run_render(
                 ) {
                     *gpu = Some(acquire_renderer(
                         pipeline,
+                        video_registry,
                         tick.viewport.device,
                         &mut timeline,
                     )?);
@@ -2425,10 +2463,12 @@ fn run_render(
         retry_start = None;
         let mut encoded = false;
         let mut fallback_failure: Option<(FailureStage, String)> = None;
-        if rendered != Some(frame.id) || latched.changed {
+        let current_video_epoch = video_registry.epoch();
+        let video_dirty = current_video_epoch != rendered_video_epoch;
+        if rendered != Some(frame.id) || latched.changed || video_dirty {
             // An rAF loop that changes nothing still commits each tick. Its
             // frame keeps the scene already encoded for the previous one.
-            if !latched.shows_rendered(rendered, rendered_animating) {
+            if video_dirty || !latched.shows_rendered(rendered, rendered_animating) {
                 let _startup =
                     (!presented).then(|| oxreact_gpu::StartupSpan::new("first-render-encode"));
                 #[cfg(debug_assertions)]
@@ -2437,6 +2477,7 @@ fn run_render(
                     Ok(()) => {
                         on_screen = false;
                         encoded = true;
+                        rendered_video_epoch = current_video_epoch;
                     }
                     Err(error) if !presented => {
                         fallback_failure = Some((FailureStage::FirstFrame, error.to_string()));
@@ -2494,6 +2535,7 @@ fn run_render(
             if graphics.report_first_frame_failure(failed, stage, reason.clone()) {
                 *gpu = Some(acquire_renderer(
                     pipeline,
+                    video_registry,
                     tick.viewport.device,
                     &mut timeline,
                 )?);

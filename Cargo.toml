@@ -18,6 +18,7 @@ publish = false
 # Internal crates
 oxreact-journal = { path = "crates/oxreact-journal", version = "0.6.1" }
 oxreact-types = { path = "crates/oxreact-types", version = "0.6.1" }
+oxreact-video = { path = "crates/oxreact-video", version = "0.6.1" }
 
 # Pins checked on crates.io on 2026-11-25. Exact pins (=) for the engines whose
 # APIs churn; move one in its own commit and say why.

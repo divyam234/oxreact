@@ -3890,6 +3890,11 @@ function navigateFrame(frame: HTMLIFrameElement, connected: boolean): void {
 
 function connectFrame(frame: HTMLIFrameElement): void { navigateFrame(frame, true); }
 
+let mediaDisconnectHook: ((node: Node) => void) | null = null;
+export function registerMediaDisconnectHook(hook: (node: Node) => void): void {
+  mediaDisconnectHook = hook;
+}
+
 function disconnectFrame(frame: HTMLIFrameElement): void {
   const document = frame.ownerDocument;
   const list = documents.get(document)?.frames;
@@ -4188,10 +4193,12 @@ function treeChanged(parent: Node, child: Node, inserted: boolean): void {
     removedFromSlots(parent, child);
     const parentConnected = customElementsActive.enabled && parent.isConnected;
     if (implementsNode(child, HTMLIFrameElement)) disconnectFrame(child);
+    mediaDisconnectHook?.(child);
     if (isSheetOwner(child)) removeSheet(child);
     customElementRemoved(child, parentConnected);
     for (const node of shadowIncludingDescendants(child)) {
       if (implementsNode(node, HTMLIFrameElement)) disconnectFrame(node);
+      mediaDisconnectHook?.(node);
       if (isSheetOwner(node)) removeSheet(node);
       customElementRemoved(node, parentConnected);
     }

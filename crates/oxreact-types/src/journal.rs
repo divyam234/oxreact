@@ -246,6 +246,8 @@ pub enum Opcode {
     AdoptSheet = 0x1B,
     /// Anchor, focus, side-table index. Zero endpoints and NO_STRING clear it.
     DocumentSelection = 0x1C,
+    /// Video NodeId, intrinsic width, intrinsic height.
+    VideoSize = 0x1D,
 }
 
 impl Opcode {
@@ -280,6 +282,7 @@ impl Opcode {
             0x1A => CreateSheet,
             0x1B => AdoptSheet,
             0x1C => DocumentSelection,
+            0x1D => VideoSize,
             _ => return None,
         })
     }
@@ -414,7 +417,7 @@ mod tests {
 
     #[test]
     fn every_opcode_round_trips() {
-        for b in 0x01..=0x1Cu8 {
+        for b in 0x01..=0x1Du8 {
             let op = Opcode::from_u8(b).unwrap();
             let r = Record {
                 op,

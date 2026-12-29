@@ -62,3 +62,15 @@ export { installFormData } from "./form-data.js";
 export { installWasm } from "./wasm.js";
 export { installCSSNamespace } from "./css-namespace.js";
 export { installWorkers } from "./worker.js";
+export {
+  AudioTrack,
+  AudioTrackList,
+  HTMLAudioElement,
+  HTMLMediaElement,
+  HTMLVideoElement,
+  MediaError,
+  TextTrack,
+  TextTrackList,
+  TimeRanges,
+  installVideo,
+} from "./media-element.js";

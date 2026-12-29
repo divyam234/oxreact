@@ -574,6 +574,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     bitmap_size: *bitmap_size,
                 }
             }
+            Content::Replaced(_, crate::Replacement::Video(video_size)) => {
+                FragmentContent::Video {
+                    id: owner,
+                    video_size: *video_size,
+                }
+            }
             Content::Replaced(_, crate::Replacement::BrokenImage) => {
                 crate::controls::broken_image(content_box.size, data.style.direction.is_rtl())
             }

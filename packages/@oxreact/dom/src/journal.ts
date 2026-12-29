@@ -37,6 +37,7 @@ export const Opcode = {
   CreateSheet: 0x1a,
   AdoptSheet: 0x1b,
   DocumentSelection: 0x1c,
+  VideoSize: 0x1d,
 } as const;
 
 export const AtomKind = {
@@ -349,7 +350,7 @@ export class Journal {
 const LAYOUT_OPCODES: ReadonlySet<number> = new Set([
   Opcode.Insert, Opcode.Remove, Opcode.SetAttr, Opcode.RemoveAttr, Opcode.SetText,
   Opcode.SetStyle, Opcode.SetState, Opcode.SetValue, Opcode.SheetInsert, Opcode.SheetDelete,
-  Opcode.FontFace, Opcode.CanvasSize, Opcode.AttachShadow, Opcode.AssignSlot, Opcode.AdoptSheet,
+  Opcode.FontFace, Opcode.CanvasSize, Opcode.VideoSize, Opcode.AttachShadow, Opcode.AssignSlot, Opcode.AdoptSheet,
 ]);
 
 const THRASH_THRESHOLD = 10;

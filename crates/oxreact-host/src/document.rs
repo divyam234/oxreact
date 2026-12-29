@@ -116,6 +116,7 @@ pub(crate) struct DocumentChannels {
     pub(crate) resources: ResourceSender,
     pub(crate) host_requests: mpsc::Sender<HostRequest>,
     pub(crate) canvas: Option<crate::canvas::Backend>,
+    pub(crate) video_registry: Option<Arc<oxreact_video::VideoSurfaceRegistry>>,
     pub(crate) native: Option<Arc<dyn NativeDispatcher>>,
     /// The pack configures an updater, so the page gets `updater`.
     pub(crate) updater: bool,
@@ -153,6 +154,7 @@ pub(crate) struct HostRuntime {
     /// Warn when a layout read forces a layout. A developer hook.
     pub(crate) forced_layout: bool,
     pub(crate) inspector: Option<crate::inspector::WindowInspector>,
+    pub(crate) video_registry: Option<Arc<oxreact_video::VideoSurfaceRegistry>>,
 }
 
 pub(crate) fn desktop_media(theme: Option<Theme>) -> MediaState {
@@ -262,6 +264,7 @@ pub(crate) fn runner<'pack>(
         resources,
         host_requests,
         canvas,
+        video_registry,
         native,
         updater,
         tap,
@@ -321,6 +324,11 @@ pub(crate) fn runner<'pack>(
     sources.origins = origins;
     let sources = if let Some(canvas) = canvas.clone() {
         sources.with_canvas_backend(canvas)
+    } else {
+        sources
+    };
+    let sources = if let Some(video_registry) = video_registry {
+        sources.with_video_registry(video_registry)
     } else {
         sources
     };
@@ -501,6 +509,7 @@ pub(crate) fn run_packed(
             tap: runtime.tap,
             forced_layout: runtime.forced_layout,
             inspector: runtime.inspector,
+            video_registry: runtime.video_registry,
         },
         initial,
         runtime.test_control,
@@ -654,6 +663,7 @@ mod tests {
                 resources,
                 host_requests: host_service.sender(),
                 canvas: None,
+                video_registry: None,
                 native: None,
                 updater: false,
                 tap: None,

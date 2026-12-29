@@ -157,6 +157,7 @@ pub(super) struct Batch {
 pub(super) struct Masks {
     pub composite: Option<u32>,
     pub backdrop: Option<u32>,
+    pub backdrop_scissor: [u32; 4],
 }
 
 #[derive(Debug)]
@@ -454,6 +455,7 @@ impl Prepared {
                 }
                 Primitive::Image(image) => {
                     let canvas;
+                    let video;
                     let levels = match image.source {
                         ImageSource::Decoded(key) => resources
                             .get(item.document, ResourceKey::Image(key), prefix)?
@@ -469,6 +471,10 @@ impl Prepared {
                             );
                             canvas.as_slice()
                         }
+                        ImageSource::Video { id } => {
+                            video = resources.video_placement(device, queue, item.document, id);
+                            video.as_slice()
+                        }
                     };
                     let Some(original) = levels.first() else {
                         continue;
@@ -478,20 +484,30 @@ impl Prepared {
                     let placed = &levels[level.min(levels.len() - 1)];
                     draw.flags[2] = 4;
                     draw.flags[3] = (image.sampling == SamplingMode::Linear) as u32;
+                    let is_video = matches!(image.source, ImageSource::Video { .. });
                     if matches!(image.source, ImageSource::Canvas { .. }) {
                         draw.flags[3] |= 2;
+                    }
+                    if is_video {
+                        draw.flags[3] |= 4;
                     }
                     draw.bounds = rect(item.bounds);
                     draw.shape = rect(image.dst);
                     draw.texels = placed.rect.map(|p| p as f32);
-                    let sx = placed.rect[2] as f32 / original.rect[2] as f32;
-                    let sy = placed.rect[3] as f32 / original.rect[3] as f32;
-                    draw.sample_rect = [
-                        draw.texels[0] + image.src.origin.x * sx,
-                        draw.texels[1] + image.src.origin.y * sy,
-                        image.src.size.width * sx,
-                        image.src.size.height * sy,
-                    ];
+                    if is_video {
+                        // Video textures may be rendered at target_size rather than intrinsic
+                        // video_size, so always sample the full decoded frame across draw.shape.
+                        draw.sample_rect = draw.texels;
+                    } else {
+                        let sx = placed.rect[2] as f32 / original.rect[2] as f32;
+                        let sy = placed.rect[3] as f32 / original.rect[3] as f32;
+                        draw.sample_rect = [
+                            draw.texels[0] + image.src.origin.x * sx,
+                            draw.texels[1] + image.src.origin.y * sy,
+                            image.src.size.width * sx,
+                            image.src.size.height * sy,
+                        ];
+                    }
                     let texture = scene.bind_texture(&placed.view);
                     scene.push(draw, props.effect, texture, scissor);
                 }
@@ -550,16 +566,39 @@ impl Prepared {
                     scale,
                 )
             });
+            let mut backdrop_scissor = [0u32; 4];
             let backdrop = (index != 0 && !effect.backdrop.is_empty()).then(|| {
                 let refs = PropertyRefs {
                     transform: effect.space,
                     ..basic
                 };
+                if let Some(projected) = oxreact_paint::project_bounds(
+                    inflate(effect.bounds.rect, 1.0 / scale),
+                    scene.matrices[effect.space.0 as usize],
+                ) {
+                    let s = f64::from(scale);
+                    let x0 = (f64::from(projected.origin.x) * s)
+                        .floor()
+                        .clamp(0.0, f64::from(full[2])) as u32;
+                    let y0 = (f64::from(projected.origin.y) * s)
+                        .floor()
+                        .clamp(0.0, f64::from(full[3])) as u32;
+                    let x1 = (f64::from(projected.max_x()) * s)
+                        .ceil()
+                        .clamp(0.0, f64::from(full[2])) as u32;
+                    let y1 = (f64::from(projected.max_y()) * s)
+                        .ceil()
+                        .clamp(0.0, f64::from(full[3])) as u32;
+                    if x1 > x0 && y1 > y0 {
+                        backdrop_scissor = [x0, y0, x1 - x0, y1 - y0];
+                    }
+                }
                 scene.push_mask(effect.bounds, refs, stop, scale)
             });
             scene.masks.push(Masks {
                 composite,
                 backdrop,
+                backdrop_scissor,
             });
         }
         Ok(scene)

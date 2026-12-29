@@ -11,6 +11,7 @@ struct Params {
 }
 
 @group(0) @binding(3) var<uniform> params: Params;
+@group(0) @binding(4) var linear_sampler: sampler;
 
 @vertex
 fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -89,7 +90,7 @@ fn blend(b: vec3f, s: vec3f, mode: u32) -> vec3f {
 fn gaussian(p: vec2i, sigma: f32, vertical: bool, clamp_edges: bool) -> vec4f {
     if sigma <= 0.0 { return textureLoad(source, p, 0); }
     let radius = ceil(sigma * 3.0);
-    let step = max(1.0, ceil(radius / 64.0));
+    let step = max(1.0, ceil(radius / 24.0));
     let taps = i32(ceil(radius / step));
     let dim = vec2i(textureDimensions(source));
     var total = vec4f(0.0);
@@ -151,6 +152,19 @@ fn opacity(p: vec2i) -> f32 {
 @fragment
 fn draw(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let p = vec2i(position.xy);
+    if params.options.x == 10u {
+        let uv = position.xy / max(params.values.xy, vec2f(1.0));
+        return textureSampleLevel(source, linear_sampler, uv, 0.0);
+    }
+    if params.options.x == 5u {
+        let origin = vec2i(i32(round(params.values.y)), i32(round(params.values.z)));
+        let dim = vec2i(textureDimensions(source));
+        let q = clamp(p - origin, vec2i(0), max(dim - vec2i(1), vec2i(0)));
+        let s = textureLoad(source, q, 0);
+        let b = textureLoad(backdrop, q, 0);
+        let amount = textureLoad(mask, p, 0).a * opacity(p);
+        return mix(b, s, amount);
+    }
     if params.options.x == 9u {
         let q = p - vec2i(i32(round(params.values.y)), i32(round(params.values.z)));
         let dim = vec2i(textureDimensions(source));
@@ -181,10 +195,6 @@ fn draw(@builtin(position) position: vec4f) -> @location(0) vec4f {
                 s.rgb * (1.0 - b.a) + b.rgb * (1.0 - s.a) + overlap,
                 s.a + b.a * (1.0 - s.a)
             );
-        }
-        case 5u: {
-            let amount = textureLoad(mask, p, 0).a * opacity(p);
-            return mix(textureLoad(backdrop, p, 0), src, amount);
         }
         case 6u: { return vec4f(src.rgb * src.a, src.a); }
         case 7u: { return vec4f(straight(src), src.a); }
