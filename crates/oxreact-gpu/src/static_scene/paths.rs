@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -15,11 +16,54 @@ use super::color::{dynamic, hue, srgb, tag};
 use crate::{Error, SCENE_FORMAT, extent};
 
 #[derive(Clone, Debug)]
-pub(super) struct CachedPaths {
+struct CachedPaths {
     hash: u64,
+    bytes: u64,
     view: wgpu::TextureView,
     clips: Vec<Option<Sprite>>,
     items: Vec<Option<Sprite>>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PathCache {
+    entries: VecDeque<CachedPaths>,
+    total_bytes: u64,
+}
+
+impl PathCache {
+    const MAX_ENTRIES: usize = 16;
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn get(&mut self, hash: u64) -> Option<&CachedPaths> {
+        let index = self.entries.iter().position(|entry| entry.hash == hash)?;
+        if index != 0 {
+            let entry = self.entries.remove(index).unwrap();
+            self.entries.push_front(entry);
+        }
+        self.entries.front()
+    }
+
+    fn insert(&mut self, entry: CachedPaths) {
+        if entry.bytes > Self::MAX_BYTES {
+            return;
+        }
+        while self.entries.len() >= Self::MAX_ENTRIES
+            || self.total_bytes.saturating_add(entry.bytes) > Self::MAX_BYTES
+        {
+            if let Some(evicted) = self.entries.pop_back() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
+        self.entries.push_front(entry);
+    }
 }
 
 fn hash_bez_path(path: &BezPath, h: &mut DefaultHasher) {
@@ -333,7 +377,7 @@ impl Paths {
         frame: &Frame,
         scale: f64,
         matrices: &[Matrix],
-        cache: &mut Option<CachedPaths>,
+        cache: &mut PathCache,
     ) -> Result<Self, Error> {
         let mut paths = Self {
             view: placeholder.clone(),
@@ -455,9 +499,7 @@ impl Paths {
             paths.items.len(),
             &jobs,
         );
-        if let Some(cached) = cache.as_ref()
-            && cached.hash == hash
-        {
+        if let Some(cached) = cache.get(hash) {
             if super::gpu_trace_enabled() {
                 eprintln!("oxreact-gpu-trace paths.cache_hit hash=0x{hash:x}");
             }
@@ -529,8 +571,9 @@ impl Paths {
                 t.elapsed().as_secs_f64() * 1000.0
             );
         }
-        *cache = Some(CachedPaths {
+        cache.insert(CachedPaths {
             hash,
+            bytes: u64::from(width) * u64::from(height) * 4,
             view: paths.view.clone(),
             clips: paths.clips.clone(),
             items: paths.items.clone(),

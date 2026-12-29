@@ -68,7 +68,9 @@ pub struct StaticRenderer {
     overdraw: Option<overdraw::Overdraw>,
     atlas_view: Option<atlas::AtlasView>,
     in_flight: Option<wgpu::SubmissionIndex>,
-    cached_paths: Option<paths::CachedPaths>,
+    cached_paths: paths::PathCache,
+    scene_targets: [Option<([u32; 2], Target)>; 2],
+    scene_slot: usize,
 }
 
 struct CachedDragImage {
@@ -200,7 +202,9 @@ impl StaticRenderer {
             overdraw: None,
             atlas_view: None,
             in_flight: None,
-            cached_paths: None,
+            cached_paths: paths::PathCache::default(),
+            scene_targets: [None, None],
+            scene_slot: 0,
         }
     }
 
@@ -212,6 +216,8 @@ impl StaticRenderer {
         self.tiles = None;
         self.tile_stats = TileStats::default();
         self.drag_cache = None;
+        self.scene_targets = [None, None];
+        self.scene_slot = 0;
         if level == Trim::All {
             self.release_vello();
         }
@@ -246,7 +252,7 @@ impl StaticRenderer {
     /// Drop the window's Vello renderer and its buffers. The next vector path
     /// or canvas draw builds a new one; resource bitmaps are untouched.
     pub fn release_vello(&mut self) {
-        self.cached_paths = None;
+        self.cached_paths.clear();
         self.canvas.release_vello();
     }
 
@@ -432,9 +438,25 @@ impl StaticRenderer {
         let data = self.prepare(frame)?;
         let overlay = self.prepare_drag_overlay(frame)?;
         let size = [width, height];
-        let target = Target::scene(&self.device, size, self.supports_view_formats);
+        let target = if let Some((cached_size, target)) = &self.scene_targets[self.scene_slot]
+            && *cached_size == size
+        {
+            target.clone()
+        } else {
+            let target = Target::scene(&self.device, size, self.supports_view_formats);
+            self.scene_targets[self.scene_slot] = Some((size, target.clone()));
+            target
+        };
+        self.scene_slot ^= 1;
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        drop(target.pass(&mut encoder, wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
+        let clear_in_first_pass = !data.instances.is_empty()
+            && data
+                .batches
+                .first()
+                .is_some_and(|batch| batch.effect == EffectId(0));
+        if !clear_in_first_pass {
+            drop(target.pass(&mut encoder, wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
+        }
         if !data.instances.is_empty() {
             let raster = self
                 .raster
@@ -458,7 +480,16 @@ impl StaticRenderer {
                     data.batches.len()
                 );
             }
-            passes.group(EffectId(0), &target, &data.batches);
+            if clear_in_first_pass {
+                passes.group_with_load(
+                    EffectId(0),
+                    &target,
+                    &data.batches,
+                    wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                );
+            } else {
+                passes.group(EffectId(0), &target, &data.batches);
+            }
             if let Some(t) = t_group {
                 eprintln!(
                     "oxreact-gpu-trace passes.group end frame={} elapsed_ms={:.2}",
@@ -838,56 +869,84 @@ impl StaticRenderer {
             ..TileStats::default()
         };
         if updates.iter().any(|update| *update != Update::Keep) {
-            let data = (!areas.is_empty())
-                .then(|| self.prepare(frame))
-                .transpose()?;
-            let raster = data
-                .as_ref()
-                .filter(|data| !data.instances.is_empty())
-                .map(|data| {
-                    self.raster
-                        .bind(&self.device, data, &areas, viewport.scale as f32)
-                })
-                .transpose()?;
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            let mut view = 0;
-            // Copies from the old scene complete before any changed tile is
-            // composited back into it, including when the scroll shift overlaps.
-            for (tile, update) in cache.tiles.iter().zip(&updates) {
-                match *update {
-                    Update::Keep => stats.reused += 1,
-                    Update::Rasterize => {
-                        let mut pass = tile
-                            .target
-                            .pass(&mut encoder, wgpu::LoadOp::Clear(wgpu::Color::WHITE));
-                        if let (Some(raster), Some(data)) = (&raster, &data) {
-                            raster.draw(&mut pass, &data.batches, tile.area, view);
+            if areas.len() > cache.tiles.len() / 2 {
+                for update in &updates {
+                    match *update {
+                        Update::Keep => stats.reused += 1,
+                        Update::Shift { .. } => stats.shifted += 1,
+                        Update::Rasterize => {}
+                    }
+                }
+                let data = self.prepare(frame)?;
+                let full = [0, 0, viewport.device[0], viewport.device[1]];
+                let raster = (!data.instances.is_empty())
+                    .then(|| {
+                        self.raster
+                            .bind(&self.device, &data, &[full], viewport.scale as f32)
+                    })
+                    .transpose()?;
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = cache
+                        .scene
+                        .pass(&mut encoder, wgpu::LoadOp::Clear(wgpu::Color::WHITE));
+                    if let Some(raster) = &raster {
+                        raster.draw(&mut pass, &data.batches, full, 0);
+                    }
+                }
+                self.submit_frame(encoder)?;
+            } else {
+                let data = (!areas.is_empty())
+                    .then(|| self.prepare(frame))
+                    .transpose()?;
+                let raster = data
+                    .as_ref()
+                    .filter(|data| !data.instances.is_empty())
+                    .map(|data| {
+                        self.raster
+                            .bind(&self.device, data, &areas, viewport.scale as f32)
+                    })
+                    .transpose()?;
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                let mut view = 0;
+                // Copies from the old scene complete before any changed tile is
+                // composited back into it, including when the scroll shift overlaps.
+                for (tile, update) in cache.tiles.iter().zip(&updates) {
+                    match *update {
+                        Update::Keep => stats.reused += 1,
+                        Update::Rasterize => {
+                            let mut pass = tile
+                                .target
+                                .pass(&mut encoder, wgpu::LoadOp::Clear(wgpu::Color::WHITE));
+                            if let (Some(raster), Some(data)) = (&raster, &data) {
+                                raster.draw(&mut pass, &data.batches, tile.area, view);
+                            }
+                            view += 1;
                         }
-                        view += 1;
-                    }
-                    Update::Shift {
-                        source,
-                        mut destination,
-                    } => {
-                        stats.shifted += 1;
-                        destination[0] -= tile.area[0];
-                        destination[1] -= tile.area[1];
-                        tiles::copy(
-                            &mut encoder,
-                            &cache.scene,
+                        Update::Shift {
                             source,
-                            &tile.target,
-                            destination,
-                        );
+                            mut destination,
+                        } => {
+                            stats.shifted += 1;
+                            destination[0] -= tile.area[0];
+                            destination[1] -= tile.area[1];
+                            tiles::copy(
+                                &mut encoder,
+                                &cache.scene,
+                                source,
+                                &tile.target,
+                                destination,
+                            );
+                        }
                     }
                 }
-            }
-            for (tile, update) in cache.tiles.iter().zip(updates) {
-                if update != Update::Keep {
-                    tiles::copy(&mut encoder, &tile.target, [0, 0], &cache.scene, tile.area);
+                for (tile, update) in cache.tiles.iter().zip(updates) {
+                    if update != Update::Keep {
+                        tiles::copy(&mut encoder, &tile.target, [0, 0], &cache.scene, tile.area);
+                    }
                 }
+                self.submit_frame(encoder)?;
             }
-            self.submit_frame(encoder)?;
         } else {
             stats.reused = updates.len();
         }
@@ -1122,6 +1181,11 @@ pub(super) fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 struct Raster {
     layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
+    solid_fast: wgpu::RenderPipeline,
+    image_fast: wgpu::RenderPipeline,
+    text_fast: wgpu::RenderPipeline,
+    shadow_fast: wgpu::RenderPipeline,
+    border_fast: wgpu::RenderPipeline,
     solid: wgpu::RenderPipeline,
     image: wgpu::RenderPipeline,
     text: wgpu::RenderPipeline,
@@ -1226,6 +1290,46 @@ impl Raster {
             bind_group_layouts: &[Some(&layout), Some(&texture_layout)],
             immediate_size: 0,
         });
+        let solid_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static solid fast pipeline",
+            include_str!("../../shaders/static_solid_fast.wgsl"),
+            "draw_solid_fast",
+        );
+        let image_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static image fast pipeline",
+            include_str!("../../shaders/static_image_fast.wgsl"),
+            "draw_image_fast",
+        );
+        let text_fast_wgsl = format!(
+            "{}\n{}",
+            crate::TEXT_COVERAGE_WGSL,
+            include_str!("../../shaders/static_text_fast.wgsl")
+        );
+        let text_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static text fast pipeline",
+            &text_fast_wgsl,
+            "draw_text_fast",
+        );
+        let shadow_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static shadow fast pipeline",
+            include_str!("../../shaders/static_shadow_fast.wgsl"),
+            "draw_shadow_fast",
+        );
+        let border_fast = Self::make_pipeline(
+            device,
+            &pipeline_layout,
+            "oxreact static border fast pipeline",
+            include_str!("../../shaders/static_border_fast.wgsl"),
+            "draw_border_fast",
+        );
         let solid = Self::make_pipeline(
             device,
             &pipeline_layout,
@@ -1273,6 +1377,11 @@ impl Raster {
         Self {
             layout,
             texture_layout,
+            solid_fast,
+            image_fast,
+            text_fast,
+            shadow_fast,
+            border_fast,
             solid,
             image,
             text,
@@ -1379,6 +1488,11 @@ impl Raster {
             })
             .collect();
         Ok(BoundRaster {
+            solid_fast: &self.solid_fast,
+            image_fast: &self.image_fast,
+            text_fast: &self.text_fast,
+            shadow_fast: &self.shadow_fast,
+            border_fast: &self.border_fast,
             solid: &self.solid,
             image: &self.image,
             text: &self.text,
@@ -1398,6 +1512,11 @@ impl Raster {
 }
 
 struct BoundRaster<'a> {
+    solid_fast: &'a wgpu::RenderPipeline,
+    image_fast: &'a wgpu::RenderPipeline,
+    text_fast: &'a wgpu::RenderPipeline,
+    shadow_fast: &'a wgpu::RenderPipeline,
+    border_fast: &'a wgpu::RenderPipeline,
     solid: &'a wgpu::RenderPipeline,
     image: &'a wgpu::RenderPipeline,
     text: &'a wgpu::RenderPipeline,
@@ -1417,6 +1536,11 @@ struct BoundRaster<'a> {
 impl BoundRaster<'_> {
     fn pipeline_for(&self, kind: PipelineKind) -> &wgpu::RenderPipeline {
         match kind {
+            PipelineKind::SolidFast => self.solid_fast,
+            PipelineKind::ImageFast => self.image_fast,
+            PipelineKind::TextFast => self.text_fast,
+            PipelineKind::ShadowFast => self.shadow_fast,
+            PipelineKind::BorderFast => self.border_fast,
             PipelineKind::Solid => self.solid,
             PipelineKind::Image => self.image,
             PipelineKind::Text => self.text,
@@ -1535,7 +1659,17 @@ struct Passes<'a> {
 }
 
 impl Passes<'_> {
-    fn group(&mut self, group: EffectId, target: &Target, mut batches: &[Batch]) {
+    fn group(&mut self, group: EffectId, target: &Target, batches: &[Batch]) {
+        self.group_with_load(group, target, batches, wgpu::LoadOp::Load);
+    }
+
+    fn group_with_load(
+        &mut self,
+        group: EffectId,
+        target: &Target,
+        mut batches: &[Batch],
+        mut first_load: wgpu::LoadOp<wgpu::Color>,
+    ) {
         while let Some(first) = batches.first() {
             if first.effect == group {
                 let count = batches
@@ -1544,7 +1678,10 @@ impl Passes<'_> {
                     .count();
                 let walk = &batches[..count];
                 self.raster.draw(
-                    &mut target.pass(self.encoder, wgpu::LoadOp::Load),
+                    &mut target.pass(
+                        self.encoder,
+                        std::mem::replace(&mut first_load, wgpu::LoadOp::Load),
+                    ),
                     walk,
                     [0, 0, self.size[0], self.size[1]],
                     0,

@@ -187,10 +187,6 @@ impl fmt::Debug for Renderer {
 /// FXC or the DXC shader compiler. On WARP, Vello therefore runs the stages
 /// before fine rasterization on the CPU, which is where WARP runs them anyway.
 ///
-/// Qualcomm Adreno GPUs on Mesa Turnip Vulkan can also lock up the GPU ring
-/// buffer in Vello's pre-`fine` compute stages, so those stages run on the
-/// CPU while `fine` rasterization and compositing remain on hardware Vulkan.
-///
 /// On OpenGL/GLES, `wgpu-hal` serializes context activation behind a single
 /// EGL context lock; initializing Vello shaders on one thread avoids cross-
 /// thread `eglMakeCurrent` contention across drivers.
@@ -212,17 +208,9 @@ pub fn vello_options(device: &wgpu::Device) -> vello::RendererOptions {
     }
 }
 
-fn is_adreno_turnip(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Vulkan
-        && (info.vendor == 0x5143
-            || info.driver.to_ascii_lowercase().contains("turnip")
-            || info.name.to_ascii_lowercase().contains("adreno"))
-}
-
 fn vello_uses_cpu_stages(info: &wgpu::AdapterInfo) -> bool {
     std::env::var("OXREACT_VELLO_CPU").as_deref() == Ok("1")
         || vello_stages_on_cpu(info.backend, info.device_type)
-        || is_adreno_turnip(info)
 }
 
 fn vello_stages_on_cpu(backend: wgpu::Backend, device_type: wgpu::DeviceType) -> bool {
@@ -990,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn adreno_turnip_uses_cpu_vello_stages() {
+    fn adreno_turnip_uses_gpu_vello_stages() {
         let base = wgpu::AdapterInfo {
             name: "Turnip Adreno (TM) 650".to_string(),
             vendor: 0x5143,
@@ -1005,45 +993,7 @@ mod tests {
             transient_saves_memory: Some(false),
             limit_bucket: None,
         };
-        assert!(is_adreno_turnip(&base));
-        assert!(vello_uses_cpu_stages(&base));
-
-        let by_vendor = wgpu::AdapterInfo {
-            name: "Unknown GPU".to_string(),
-            driver: String::new(),
-            ..base.clone()
-        };
-        assert!(is_adreno_turnip(&by_vendor));
-
-        let by_driver = wgpu::AdapterInfo {
-            vendor: 0,
-            name: "Unknown GPU".to_string(),
-            driver: "Mesa Turnip".to_string(),
-            ..base.clone()
-        };
-        assert!(is_adreno_turnip(&by_driver));
-
-        let by_name = wgpu::AdapterInfo {
-            vendor: 0,
-            name: "Adreno 650".to_string(),
-            driver: String::new(),
-            ..base.clone()
-        };
-        assert!(is_adreno_turnip(&by_name));
-
-        let amd = wgpu::AdapterInfo {
-            name: "AMD Radeon RX 7800".to_string(),
-            vendor: 0x1002,
-            driver: "radv".to_string(),
-            ..base.clone()
-        };
-        assert!(!is_adreno_turnip(&amd));
-
-        let metal = wgpu::AdapterInfo {
-            backend: wgpu::Backend::Metal,
-            ..base
-        };
-        assert!(!is_adreno_turnip(&metal));
+        assert!(!vello_uses_cpu_stages(&base));
     }
 
     #[test]

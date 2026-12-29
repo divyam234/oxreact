@@ -135,6 +135,32 @@ fn inverse_plane(world: Matrix) -> Option<[[f32; 4]; 3]> {
     Some(inverse.map(|[a, b, c]| [a as f32, b as f32, c as f32, 0.0]))
 }
 
+fn is_affine_2d(world: Matrix) -> bool {
+    world[0][3] == 0.0 && world[1][3] == 0.0 && world[3][3] == 1.0 && inverse_plane(world).is_some()
+}
+
+fn exact_integer_scissor(rect: Rect, world: Matrix, scale: f32) -> bool {
+    if rect.size.width < 0.0 || rect.size.height < 0.0 || !pixel_aligned(world, scale) {
+        return false;
+    }
+    let edges = [
+        (rect.origin.x + world[3][0]) * scale,
+        (rect.origin.y + world[3][1]) * scale,
+        (rect.max_x() + world[3][0]) * scale,
+        (rect.max_y() + world[3][1]) * scale,
+    ];
+    edges.iter().all(|e| e.is_finite() && e.fract() == 0.0)
+}
+
+fn is_uniform_solid_border(inst: &Instance) -> bool {
+    let Some(first) = (0..4).find(|&i| inst.params[i] > 0.0) else {
+        return false;
+    };
+    (0..4)
+        .filter(|&j| inst.params[j] > 0.0)
+        .all(|j| inst.extra[j] == 2.0 && inst.colors[j] == inst.colors[first])
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct Clip {
@@ -147,6 +173,11 @@ pub(super) struct Clip {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PipelineKind {
+    SolidFast,
+    ImageFast,
+    TextFast,
+    ShadowFast,
+    BorderFast,
     Solid,
     Image,
     Text,
@@ -237,6 +268,7 @@ impl Prepared {
         let list = &frame.frame.display_list;
         let props = &frame.frame.property_trees;
         let mut scissor = Vec::with_capacity(props.clips.len());
+        let mut exact_scissor = Vec::with_capacity(props.clips.len());
         let mut clips = Vec::with_capacity(props.clips.len());
         for (index, node) in props.clips.iter().enumerate() {
             let mut clip = Clip::zeroed();
@@ -246,6 +278,15 @@ impl Prepared {
                 viewport.device[0],
                 viewport.device[1],
             ]);
+            let parent_exact = if index == 0 {
+                true
+            } else {
+                exact_scissor
+                    .get(node.parent.0 as usize)
+                    .copied()
+                    .unwrap_or(false)
+            };
+            let mut is_exact = false;
             clip.flags[0] = node.parent.0;
             let world = matrices[node.space.0 as usize];
             if let Some(inverse) = inverse_plane(world) {
@@ -258,12 +299,15 @@ impl Prepared {
                         // Square overflow takes the same scissor fast path as a rect.
                         if clip.radii == [[0.0; 4]; 2] {
                             bounds = scissor_rect(bounds, shape.rect, world, scale);
+                            is_exact =
+                                parent_exact && exact_integer_scissor(shape.rect, world, scale);
                         }
                     }
                     Some(ClipShape::Rect(shape)) => {
                         let shape = snap_box(*shape, world, scale);
                         clip.shape = rect(shape);
                         bounds = scissor_rect(bounds, shape, world, scale);
+                        is_exact = parent_exact && exact_integer_scissor(shape, world, scale);
                     }
                     Some(ClipShape::AxisAligned { rect: shape, axes }) => {
                         clip.shape = rect(snap_box(*shape, world, scale));
@@ -279,12 +323,15 @@ impl Prepared {
                             clip.flags[1] = 3;
                         }
                     }
-                    None => {}
+                    None => {
+                        is_exact = parent_exact;
+                    }
                 }
             } else {
                 clip.flags[1] = 3;
             }
             scissor.push(bounds);
+            exact_scissor.push(is_exact);
             clips.push(clip);
         }
         let ramps = Ramps::new(device, queue, list, placeholder)?;
@@ -327,6 +374,9 @@ impl Prepared {
             }
             let mut draw = Instance::new(inflate(item.bounds, 1.0 / scale), props_ref, 0);
             draw.clip_stop[0] = stop.0;
+            if stop == ClipId(0) && exact_scissor[props_ref.clip.0 as usize] {
+                draw.clip_stop[0] = draw.flags[1];
+            }
             let props = props_ref;
             match &item.primitive {
                 Primitive::RoundedRect { shape, color } => {
@@ -655,9 +705,27 @@ impl Prepared {
     }
 
     fn push(&mut self, instance: Instance, effect: EffectId, texture: usize, scissor: [u32; 4]) {
+        let unclipped = instance.flags[1] == instance.clip_stop[0];
+        let world = self.matrices[instance.flags[0] as usize];
+        let affine = unclipped && is_affine_2d(world);
         let pipeline = match instance.flags[2] {
+            0 if affine => PipelineKind::SolidFast,
             0 => PipelineKind::Solid,
+            1 if affine && is_uniform_solid_border(&instance) => PipelineKind::BorderFast,
+            2 if affine => PipelineKind::ShadowFast,
+            4 if affine
+                && (instance.flags[3] & 1) != 0
+                && (instance.flags[3] & 2) == 0
+                && instance.period[2] == 0.0
+                && instance.shape[2] > 0.0
+                && instance.shape[3] > 0.0 =>
+            {
+                PipelineKind::ImageFast
+            }
             4 => PipelineKind::Image,
+            5 if affine && instance.shape[2] > 0.0 && instance.shape[3] > 0.0 => {
+                PipelineKind::TextFast
+            }
             5 => PipelineKind::Text,
             _ => PipelineKind::Complex,
         };

@@ -142,6 +142,22 @@ impl TileCache {
                 .map(|tile| motion.update(tile.area))
                 .collect();
         }
+        if let Some(damage) = clip_only_damage(old, frame) {
+            return self
+                .tiles
+                .iter()
+                .map(|tile| {
+                    if damage
+                        .iter()
+                        .any(|area| intersection(tile.area, *area).is_some())
+                    {
+                        Update::Rasterize
+                    } else {
+                        Update::Keep
+                    }
+                })
+                .collect();
+        }
         if let Damage::Rects { base, rects } = &b.damage
             && *base == old.id
             && a.property_trees == b.property_trees
@@ -480,6 +496,59 @@ fn translation_only(matrix: Matrix) -> bool {
         && matrix[3][3] == 1.0
 }
 
+fn clip_shape_rect(shape: &Option<ClipShape>) -> Option<Rect> {
+    match shape {
+        Some(ClipShape::Rect(rect)) => Some(*rect),
+        Some(ClipShape::RoundedRect(shape)) => Some(shape.rect),
+        _ => None,
+    }
+}
+
+/// When only rectangular or rounded-rect clip geometries changed inside a
+/// single-effect tree, only tiles intersecting the old or new clip rectangles
+/// need rasterization.
+fn clip_only_damage(old: &CommittedFrame, next: &CommittedFrame) -> Option<Vec<PixelRect>> {
+    let a = &old.frame.property_trees;
+    let b = &next.frame.property_trees;
+    if !same_items(old, next)
+        || a.transforms != b.transforms
+        || a.effects != b.effects
+        || a.effects.len() != 1
+        || a.scrolls != b.scrolls
+        || a.clips.len() != b.clips.len()
+    {
+        return None;
+    }
+    let world = world_transforms(b);
+    let fringe = (1.0 / next.viewport.scale) as f32;
+    let mut damage = Vec::new();
+    for (before, after) in a.clips.iter().zip(&*b.clips) {
+        if before == after {
+            continue;
+        }
+        if before.parent != after.parent || before.space != after.space {
+            return None;
+        }
+        let r_old = clip_shape_rect(&before.shape)?;
+        let r_new = clip_shape_rect(&after.shape)?;
+        for r in [r_old, r_new] {
+            if r.size.width > 0.0 && r.size.height > 0.0 {
+                let projected = project_bounds(r, world[after.space.0 as usize])?;
+                let ink = Rect::new(
+                    projected.origin.x - fringe,
+                    projected.origin.y - fringe,
+                    projected.size.width + 2.0 * fringe,
+                    projected.size.height + 2.0 * fringe,
+                );
+                if let Some(area) = pixel_bounds(ink, next.viewport, false) {
+                    damage.push(area);
+                }
+            }
+        }
+    }
+    Some(damage)
+}
+
 pub(super) fn copy(
     encoder: &mut wgpu::CommandEncoder,
     from: &Target,
@@ -500,4 +569,105 @@ pub(super) fn copy(
         },
         crate::extent(width, height),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxreact_paint::{
+        ClipNode, EffectId, EffectNode, Frame, HitTestTree, PropertyTrees, RoundedRect,
+        TransformNode,
+    };
+    use oxreact_types::{
+        NodeId,
+        fragment::BlendMode,
+        render::{FrameFocus, FrameId, ResourceSeq},
+    };
+
+    fn test_frame(id: u64, clip_rect: Rect) -> CommittedFrame {
+        let viewport_rect = Rect::new(0.0, 0.0, 1200.0, 600.0);
+        let identity: Matrix = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        CommittedFrame {
+            id: FrameId(id),
+            viewport: Viewport {
+                css: viewport_rect.size,
+                device: [1200, 600],
+                scale: 1.0,
+                epoch: 0,
+            },
+            frame: Frame {
+                focus: FrameFocus::default(),
+                display_list: Arc::new(Vec::new()),
+                property_trees: PropertyTrees {
+                    transforms: Arc::from([TransformNode {
+                        fragment: None,
+                        parent: TransformId(0),
+                        owner: NodeId::from_raw(0),
+                        local: identity,
+                        scroll: ScrollId(0),
+                        sticky: None,
+                        preserve_3d: false,
+                    }]),
+                    clips: Arc::from([
+                        ClipNode {
+                            parent: ClipId(0),
+                            space: TransformId(0),
+                            shape: None,
+                        },
+                        ClipNode {
+                            parent: ClipId(0),
+                            space: TransformId(0),
+                            shape: Some(ClipShape::RoundedRect(RoundedRect::new(
+                                clip_rect,
+                                [Size {
+                                    width: 12.0,
+                                    height: 12.0,
+                                }; 4],
+                            ))),
+                        },
+                    ]),
+                    effects: Arc::from([EffectNode {
+                        parent: EffectId(0),
+                        bounds: RoundedRect::new(viewport_rect, [Size::default(); 4]),
+                        space: TransformId(0),
+                        clip: ClipId(0),
+                        opacity: 1.0,
+                        filters: Box::new([]),
+                        backdrop: Box::new([]),
+                        blend: BlendMode::Normal,
+                        isolated: false,
+                    }]),
+                    scrolls: Box::new([]),
+                    animations: Arc::from([]),
+                },
+                hit_test: HitTestTree::default(),
+                resource_updates: ResourceSeq(0),
+                damage: Damage::Full,
+                ime_area: None,
+                overlay_items: None,
+            },
+            publication: None,
+            drag_overlay: None,
+            debug: None,
+        }
+    }
+
+    #[test]
+    fn clip_only_rounded_rect_change_damages_only_intersecting_tiles() {
+        let old = test_frame(1, Rect::new(40.0, 40.0, 120.0, 36.0));
+        let next = test_frame(2, Rect::new(160.0, 40.0, 120.0, 36.0));
+        let damage = clip_only_damage(&old, &next).expect("expected localized clip damage");
+        assert_eq!(damage.len(), 2);
+        let tile_0 = [0, 0, 512, 512];
+        let tile_1 = [512, 0, 512, 512];
+        let tile_2 = [1024, 0, 176, 512];
+        assert!(damage.iter().any(|r| intersection(tile_0, *r).is_some()));
+        assert!(!damage.iter().any(|r| intersection(tile_1, *r).is_some()));
+        assert!(!damage.iter().any(|r| intersection(tile_2, *r).is_some()));
+    }
 }
