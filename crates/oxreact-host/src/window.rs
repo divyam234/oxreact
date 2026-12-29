@@ -2195,7 +2195,7 @@ fn run_render(
         let wake = [
             retry_start.filter(|_| !debugger_paused),
             pending
-                .filter(|_| presented && !debugger_paused)
+                .filter(|_| presented && !debugger_paused && channel.busy())
                 .map(|tick| tick.commit_deadline),
             capture.as_ref().map(|capture| capture.deadline),
             idle_trim.deadline(),
@@ -2381,7 +2381,7 @@ fn run_render(
         }
         let Some(tick) = pending else { continue };
         let ready = if presented {
-            Instant::now() >= tick.commit_deadline
+            Instant::now() >= tick.commit_deadline || !channel.busy()
         } else {
             committed || retry_start.is_some_and(|at| Instant::now() >= at)
         };
@@ -2598,11 +2598,11 @@ fn run_render(
             }
         }
         probes.retain(|probe| !probe.complete(presentations.back(), presented_at));
-        let mut request_frame = std::mem::take(&mut wake_after_latch)
-            || presentation.scrolled
+        let mut doc_request = std::mem::take(&mut wake_after_latch)
             || presentation.boundary_updated
-            || animating
             || (!channel.busy() && !probes.is_empty());
+        let compositor_redraw = animating || presentation.scrolled;
+        let mut request_frame = doc_request || compositor_redraw;
         if let Some(wait) = &mut idle {
             let quiet =
                 !request_frame && !pipeline.input.pending() && !channel.wake.work_requested();
@@ -2617,7 +2617,9 @@ fn run_render(
                 };
                 control::send(wait.reply, outcome);
             } else {
-                request_frame |= !channel.busy();
+                let need_tick = !channel.busy();
+                doc_request |= need_tick;
+                request_frame |= need_tick;
             }
         }
         if !presented {
@@ -2634,10 +2636,12 @@ fn run_render(
         } else if presentation.published_hits && !proxy.send(WindowUpdate::Presented) {
             break;
         }
-        document_redraw |= request_frame || channel.wake.requested();
+        document_redraw |= doc_request || channel.wake.requested();
         // Committed can arrive just before the latch, after the deadline.
         // Retry that commit without forcing another document animation tick.
-        if (document_redraw || pipeline.has_pending_frame()) && !wake_window(proxy, &clock, tick) {
+        if (document_redraw || compositor_redraw || pipeline.has_pending_frame())
+            && !wake_window(proxy, &clock, tick)
+        {
             break;
         }
     }

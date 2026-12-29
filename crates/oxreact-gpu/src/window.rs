@@ -756,7 +756,7 @@ impl SurfacePresenter {
         }
         config.present_mode = wgpu::PresentMode::Fifo;
         let blitter = wgpu::util::TextureBlitterBuilder::new(device, config.format)
-            .sample_type(wgpu::FilterMode::Linear)
+            .sample_type(wgpu::FilterMode::Nearest)
             .build();
         Ok(Self {
             surface,

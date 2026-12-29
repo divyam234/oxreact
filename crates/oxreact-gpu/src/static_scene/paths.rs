@@ -448,20 +448,24 @@ impl Paths {
                 if !effect_has_filter[eff] {
                     let sb = Source::Item(path).bounds();
                     if sb.is_finite() && sb.width() > 0.0 && sb.height() > 0.0 {
-                        let local_rect = Rect::new(
-                            sb.x0 as f32,
-                            sb.y0 as f32,
-                            sb.width() as f32,
-                            sb.height() as f32,
-                        );
-                        if let Some(p) =
-                            oxreact_paint::project_bounds(local_rect, matrices[space as usize])
-                            && (p.max_x() < -2.0
-                                || p.max_y() < -2.0
-                                || p.origin.x > css_w + 2.0
-                                || p.origin.y > css_h + 2.0)
-                        {
-                            return None;
+                        let is_small_icon =
+                            sb.width() * scale <= 128.0 && sb.height() * scale <= 128.0;
+                        if !is_small_icon {
+                            let local_rect = Rect::new(
+                                sb.x0 as f32,
+                                sb.y0 as f32,
+                                sb.width() as f32,
+                                sb.height() as f32,
+                            );
+                            if let Some(p) =
+                                oxreact_paint::project_bounds(local_rect, matrices[space as usize])
+                                && (p.max_x() < -2.0
+                                    || p.max_y() < -2.0
+                                    || p.origin.x > css_w + 2.0
+                                    || p.origin.y > css_h + 2.0)
+                            {
+                                return None;
+                            }
                         }
                     }
                 }
@@ -657,14 +661,9 @@ fn path_pixel_grid(world: Matrix, scale: f64) -> Option<Affine> {
         return None;
     }
     let scale = scale / w;
-    let phase = (
-        (f64::from(world[3][0]) * scale).rem_euclid(1.0),
-        (f64::from(world[3][1]) * scale).rem_euclid(1.0),
+    let grid = Affine::scale_non_uniform(
+        f64::from(world[0][0]) * scale,
+        f64::from(world[1][1]) * scale,
     );
-    let grid = Affine::translate(phase)
-        * Affine::scale_non_uniform(
-            f64::from(world[0][0]) * scale,
-            f64::from(world[1][1]) * scale,
-        );
     grid.is_finite().then_some(grid)
 }

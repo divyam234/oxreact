@@ -104,6 +104,30 @@ function scrollTo(owner: Owner, first: Position | number | null | undefined, y: 
   if (options != null) write(owner, { left: options.left, top: options.top });
 }
 
+function scrollBy(owner: Owner, first: Position | number | null | undefined, y: number | undefined, count: number): void {
+  if (count === 1 && first != null && typeof first !== "object" && typeof first !== "function") {
+    throw new TypeError("scrollBy requires both coordinates or an options object");
+  }
+  let dx: number | undefined;
+  let dy: number | undefined;
+  if (count >= 2) {
+    dx = Number(first);
+    dy = Number(y);
+  } else {
+    const options = first as Position | null | undefined;
+    validateBehavior(options?.behavior);
+    if (options == null) return;
+    dx = options.left;
+    dy = options.top;
+  }
+  if (dx === undefined && dy === undefined) return;
+  const current = states.get(documentOf(owner))?.requested.get(owner) ?? offset(owner);
+  write(owner, {
+    left: dx === undefined ? undefined : current.left + coordinate(dx),
+    top: dy === undefined ? undefined : current.top + coordinate(dy),
+  });
+}
+
 function alignment(value: unknown, fallback: Alignment): Alignment {
   if (value === undefined) return fallback;
   if (value === "start" || value === "center" || value === "end" || value === "nearest") return value;
@@ -228,9 +252,19 @@ export function installScroll(global: Record<PropertyKey, unknown>, document: Do
       set(this: Element, value: number) { write(scrollOwner(this), { top: value }); },
       configurable: true,
     },
+    scroll: {
+      value: function(this: Element, first?: Position | number, y?: number) {
+        scrollTo(scrollOwner(this), first, y, arguments.length);
+      }, configurable: true, writable: true,
+    },
     scrollTo: {
       value: function(this: Element, first?: Position | number, y?: number) {
         scrollTo(scrollOwner(this), first, y, arguments.length);
+      }, configurable: true, writable: true,
+    },
+    scrollBy: {
+      value: function(this: Element, first?: Position | number, y?: number) {
+        scrollBy(scrollOwner(this), first, y, arguments.length);
       }, configurable: true, writable: true,
     },
     scrollIntoView: {
@@ -242,8 +276,13 @@ export function installScroll(global: Record<PropertyKey, unknown>, document: Do
   const scrollWindow = function(first?: Position | number, y?: number) {
     scrollTo(document, first, y, arguments.length);
   };
+  const scrollWindowBy = function(first?: Position | number, y?: number) {
+    scrollBy(document, first, y, arguments.length);
+  };
   Object.defineProperties(global, {
+    scroll: { value: scrollWindow, configurable: true, writable: true },
     scrollTo: { value: scrollWindow, configurable: true, writable: true },
+    scrollBy: { value: scrollWindowBy, configurable: true, writable: true },
     scrollX: { get: () => offset(document).left, configurable: true },
     scrollY: { get: () => offset(document).top, configurable: true },
     pageXOffset: { get: () => offset(document).left, configurable: true },

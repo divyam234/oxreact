@@ -139,6 +139,16 @@ fn is_affine_2d(world: Matrix) -> bool {
     world[0][3] == 0.0 && world[1][3] == 0.0 && world[3][3] == 1.0 && inverse_plane(world).is_some()
 }
 
+fn is_pure_translation_2d(world: Matrix) -> bool {
+    world[0][0] == 1.0
+        && world[0][1] == 0.0
+        && world[0][3] == 0.0
+        && world[1][0] == 0.0
+        && world[1][1] == 1.0
+        && world[1][3] == 0.0
+        && world[3][3] == 1.0
+}
+
 fn axis_aligned_2d(world: Matrix) -> bool {
     world[0][1] == 0.0
         && world[0][2] == 0.0
@@ -941,6 +951,19 @@ impl Prepared {
                     scene.push(draw, props.effect, texture, scissor);
                 }
                 Primitive::GlyphRun(run) => {
+                    let world = scene.matrices[props.transform.0 as usize];
+                    let pure_translation = is_pure_translation_2d(world);
+                    let s = f64::from(scale);
+                    let (snap_dx_dev, snap_dy_dev) = if pure_translation {
+                        let tx_dev = f64::from(world[3][0]) * s;
+                        let ty_dev = f64::from(world[3][1]) * s;
+                        (
+                            (tx_dev + 0.5).floor() - tx_dev,
+                            (ty_dev + 0.5).floor() - ty_dev,
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
                     for &(key, position) in &run.glyphs {
                         let resource =
                             resources.get(item.document, ResourceKey::Glyph(key), prefix)?;
@@ -950,14 +973,27 @@ impl Prepared {
                         let [bx, by] = resource.bearing.map(|v| v as f32);
                         let [x, y, w, h] = placed.rect.map(|p| p as f32);
                         let [anchor_x, anchor_y] = key.device_origin(position);
-                        let dst = Rect::new(
-                            (anchor_x + bx) / scale,
-                            (anchor_y - by) / scale,
-                            w / scale,
-                            h / scale,
-                        );
+                        let dst = if resource.coverage && pure_translation {
+                            Rect::new(
+                                ((f64::from(anchor_x + bx) + snap_dx_dev) / s) as f32,
+                                ((f64::from(anchor_y - by) + snap_dy_dev) / s) as f32,
+                                w / scale,
+                                h / scale,
+                            )
+                        } else {
+                            Rect::new(
+                                (anchor_x + bx) / scale,
+                                (anchor_y - by) / scale,
+                                w / scale,
+                                h / scale,
+                            )
+                        };
                         draw.flags[2] = if resource.coverage { 5 } else { 4 };
-                        draw.flags[3] = 1;
+                        draw.flags[3] = if resource.coverage && pure_translation {
+                            0
+                        } else {
+                            1
+                        };
                         draw.bounds = rect(dst);
                         draw.shape = draw.bounds;
                         draw.texels = [x, y, w, h];
@@ -973,9 +1009,26 @@ impl Prepared {
                 }
                 Primitive::Path(_) => {
                     if let Some(sprite) = paths.items[index] {
+                        let world = scene.matrices[props.transform.0 as usize];
+                        let pure_translation = sprite.aligned && is_pure_translation_2d(world);
+                        let bounds = if pure_translation {
+                            let s = f64::from(scale);
+                            let tx_dev = f64::from(world[3][0]) * s;
+                            let ty_dev = f64::from(world[3][1]) * s;
+                            let dx = ((tx_dev + 0.5).floor() - tx_dev) / s;
+                            let dy = ((ty_dev + 0.5).floor() - ty_dev) / s;
+                            Rect::new(
+                                (f64::from(sprite.bounds.origin.x) + dx) as f32,
+                                (f64::from(sprite.bounds.origin.y) + dy) as f32,
+                                sprite.bounds.size.width,
+                                sprite.bounds.size.height,
+                            )
+                        } else {
+                            sprite.bounds
+                        };
                         draw.flags[2] = 6;
-                        draw.flags[3] = sprite.aligned as u32;
-                        draw.bounds = rect(sprite.bounds);
+                        draw.flags[3] = (sprite.aligned as u32) | ((pure_translation as u32) << 1);
+                        draw.bounds = rect(bounds);
                         draw.shape = draw.bounds;
                         draw.texels = sprite.texels.map(|p| p as f32);
                         scene.push(draw, props.effect, 1, scissor);
@@ -1533,5 +1586,180 @@ mod tests {
                 "expected snapped clip for scroll_top={scroll_top} ({snapped:?}) to be exact at 1.25x"
             );
         }
+    }
+
+    #[test]
+    fn glyph_snap_flag_and_bounds_for_fractional_scroll_vs_scaled() {
+        if std::env::var("OXREACT_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        use std::sync::Arc;
+        use oxreact_paint::{
+            DisplayItem, Frame, GlyphRun, ItemId, PaintColor, PropertyTrees, TransformNode,
+        };
+        use oxreact_types::{
+            DocumentId, NodeId,
+            render::{
+                Bitmap, BitmapFormat, FontInstanceId, FrameId, GlyphKey, ResourceMessage,
+                ResourceSeq, ResourceUpdate, Viewport,
+            },
+        };
+
+        let gpu = pollster::block_on(crate::StaticRenderer::headless()).unwrap();
+        let device = gpu.device().clone();
+        let queue = gpu.queue().clone();
+        let mut resources = Resources::new(&device);
+        let placeholder =
+            texture(&device, [1, 1], SCENE_FORMAT).create_view(&Default::default());
+        let key = GlyphKey::for_position(FontInstanceId(1), 7, Point { x: 10.0, y: 20.0 }, 1.25);
+        resources
+            .apply(
+                &device,
+                &queue,
+                &super::super::effects::Effects::new(&device),
+                &mut oxreact_canvas::Renderer::lazy(&device, &queue),
+                [ResourceMessage {
+                    document: DocumentId::ROOT,
+                    seq: ResourceSeq(1),
+                    update: ResourceUpdate::PutGlyph {
+                        key,
+                        bitmap: Bitmap {
+                            size: [8, 12],
+                            stride: 8,
+                            format: BitmapFormat::R8Coverage,
+                            pixels: vec![255; 96].into(),
+                        },
+                        bearing: [1, 10],
+                    },
+                }],
+                false,
+            )
+            .unwrap();
+
+        let make_frame = |local: Matrix| {
+            let props = PropertyTrees {
+                transforms: Arc::from([TransformNode {
+                    fragment: None,
+                    parent: oxreact_paint::TransformId(0),
+                    owner: NodeId::NONE,
+                    local,
+                    scroll: oxreact_paint::ScrollId(0),
+                    sticky: None,
+                    preserve_3d: false,
+                }]),
+                clips: Arc::from([oxreact_paint::ClipNode {
+                    parent: ClipId(0),
+                    space: oxreact_paint::TransformId(0),
+                    shape: None,
+                }]),
+                effects: Arc::from([oxreact_paint::EffectNode {
+                    parent: EffectId(0),
+                    bounds: RoundedRect::new(Rect::new(0.0, 0.0, 200.0, 200.0), Default::default()),
+                    space: oxreact_paint::TransformId(0),
+                    clip: ClipId(0),
+                    opacity: 1.0,
+                    filters: Box::new([]),
+                    backdrop: Box::new([]),
+                    blend: oxreact_types::fragment::BlendMode::Normal,
+                    isolated: false,
+                }]),
+                scrolls: Box::from([oxreact_paint::ScrollNode {
+                    parent: oxreact_paint::ScrollId(0),
+                    owner: DocumentId::ROOT.node(NodeId::NONE),
+                    space: oxreact_paint::TransformId(0),
+                    scrollport: Rect::new(0.0, 0.0, 200.0, 200.0),
+                    overflow: Rect::new(0.0, 0.0, 200.0, 200.0),
+                    initial_offset: Point::default(),
+                    generation: 0,
+                    axes: [false; 2],
+                    wheel_axes: [false; 2],
+                    overlay_scrollbars: false,
+                    scrollbar_interaction: Default::default(),
+                    overscroll: [oxreact_types::fragment::OverscrollBehavior::Auto; 2],
+                }]),
+                animations: Arc::from([]),
+            };
+            CommittedFrame {
+                id: FrameId(1),
+                viewport: Viewport {
+                    css: Size {
+                        width: 200.0,
+                        height: 200.0,
+                    },
+                    device: [250, 250],
+                    scale: 1.25,
+                    epoch: 1,
+                },
+                frame: Frame {
+                    focus: Default::default(),
+                    display_list: Arc::new(vec![DisplayItem {
+                        document: DocumentId::ROOT,
+                        id: ItemId(FragmentId(0), 0),
+                        bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+                        properties: PropertyRefs::default(),
+                        primitive: Primitive::GlyphRun(GlyphRun {
+                            color: PaintColor {
+                                space: oxreact_paint::ColorSpace::Srgb,
+                                rgba: [1.0, 1.0, 1.0, 1.0],
+                            },
+                            glyphs: Box::new([(key, Point { x: 10.0, y: 20.0 })]),
+                        }),
+                    }]),
+                    property_trees: props,
+                    hit_test: Default::default(),
+                    resource_updates: ResourceSeq(1),
+                    damage: oxreact_paint::Damage::Full,
+                    ime_area: None,
+                    overlay_items: None,
+                },
+                publication: None,
+                drag_overlay: None,
+                debug: None,
+            }
+        };
+
+        let mut scrolled = identity_matrix();
+        scrolled[3][1] = -2.0;
+        let frame = make_frame(scrolled);
+        let paths = Paths {
+            view: placeholder.clone(),
+            clips: Vec::new(),
+            items: Vec::new(),
+        };
+        let mut warned = HashSet::new();
+        let prep = Prepared::new(
+            &device,
+            &queue,
+            &resources,
+            &frame,
+            (&paths, vec![scrolled]),
+            &placeholder,
+            &mut warned,
+        )
+        .unwrap();
+        let inst = prep.instances[0];
+        assert_eq!(inst.flags[3], 0);
+        // ty_dev = -2.5 -> floor(-2.5 + 0.5) = -2.0 -> delta = +0.5 dev px.
+        // anchor_y = 25.0, by = 10 -> (15.0 + 0.5) / 1.25 = 12.4
+        let snapped_y_dev = (f64::from(inst.bounds[1]) - 2.0) * 1.25;
+        assert!(
+            (snapped_y_dev - snapped_y_dev.round()).abs() < 1e-3,
+            "expected integer device y after scroll, got {snapped_y_dev}"
+        );
+
+        let mut scaled = identity_matrix();
+        scaled[0][0] = 1.5;
+        let frame_scaled = make_frame(scaled);
+        let prep_scaled = Prepared::new(
+            &device,
+            &queue,
+            &resources,
+            &frame_scaled,
+            (&paths, vec![scaled]),
+            &placeholder,
+            &mut warned,
+        )
+        .unwrap();
+        assert_eq!(prep_scaled.instances[0].flags[3], 1);
     }
 }

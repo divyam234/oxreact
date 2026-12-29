@@ -3,6 +3,7 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, mpsc},
+    time::Instant,
 };
 
 use oxreact_compositor::ScrollOffsets;
@@ -25,6 +26,7 @@ struct Wheel {
     chain: Box<[DocumentNode]>,
     delta: [f64; 2],
     mode: DeltaMode,
+    time: Instant,
     request: u32,
     decision: Option<mpsc::Receiver<Result<InputResult, DocumentError>>>,
 }
@@ -66,6 +68,7 @@ impl InputQueue {
                 chain: hit.scroll_chain,
                 delta: [delta[0], delta[1]],
                 mode: *mode,
+                time: task.time,
                 request: task.request,
                 decision,
             });
@@ -83,8 +86,13 @@ impl InputQueue {
             if wheel.decision.is_some() {
                 self.wheels.push_back(wheel);
             } else {
-                self.scroll
-                    .wheel(&wheel.snapshot, &wheel.chain, wheel.delta, wheel.mode);
+                self.scroll.wheel_at(
+                    &wheel.snapshot,
+                    &wheel.chain,
+                    wheel.delta,
+                    wheel.mode,
+                    wheel.time,
+                );
             }
         }
         Ok(())
@@ -108,9 +116,13 @@ impl InputQueue {
             };
             let wheel = self.wheels.pop_front().unwrap();
             if !canceled {
-                changed |=
-                    self.scroll
-                        .wheel(&wheel.snapshot, &wheel.chain, wheel.delta, wheel.mode);
+                changed |= self.scroll.wheel_at(
+                    &wheel.snapshot,
+                    &wheel.chain,
+                    wheel.delta,
+                    wheel.mode,
+                    wheel.time,
+                );
             }
         }
         changed

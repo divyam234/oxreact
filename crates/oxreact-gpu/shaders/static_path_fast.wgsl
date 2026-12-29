@@ -43,15 +43,25 @@ struct Vertex {
 fn vertex(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) index: u32) -> Vertex {
     let corners = array(vec2f(0.0, 0.0), vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
     let bounds = items[index].bounds;
-    let point = bounds.xy + corners[vertex_id] * bounds.zw;
     let tx = items[index].flags.x;
-    let world = transforms[tx].forward * vec4f(point, 0.0, 1.0);
+    let texels = items[index].texels;
+    var world: vec4f;
+    var texel: vec2f;
+    if (items[index].flags.w & 2u) != 0u {
+        let origin_world = (transforms[tx].forward * vec4f(bounds.xy, 0.0, 1.0)).xy;
+        let origin_dev = floor(origin_world * viewport.scale + 0.5);
+        let pos_dev = origin_dev + corners[vertex_id] * texels.zw;
+        world = vec4f(pos_dev / viewport.scale, 0.0, 1.0);
+        texel = texels.xy + corners[vertex_id] * texels.zw;
+    } else {
+        let point = bounds.xy + corners[vertex_id] * bounds.zw;
+        world = transforms[tx].forward * vec4f(point, 0.0, 1.0);
+        let shape = items[index].shape;
+        let uv = (point - shape.xy) / shape.zw;
+        texel = texels.xy + uv * texels.zw;
+    }
     let local_world = world.xy - viewport.origin * (world.w / viewport.scale);
     let ndc = local_world * (vec2f(2.0, -2.0) / viewport.css_size) + vec2f(-world.w, world.w);
-    let shape = items[index].shape;
-    let uv = (point - shape.xy) / shape.zw;
-    let texels = items[index].texels;
-    let texel = texels.xy + uv * texels.zw;
     let texel_bounds = vec4f(texels.xy + 0.5, texels.xy + texels.zw - 0.5);
     return Vertex(vec4f(ndc, 0.0, world.w), texel, texel_bounds);
 }

@@ -344,13 +344,13 @@ impl RenderPipeline {
             .hits
             .latest()
             .is_some_and(|snapshot| self.bars.repeat(&snapshot, tick.vsync));
-        let scrolled = self.compositor.latch_scroll();
+        let (scrolled, scroll_animating) = self.compositor.latch_scroll_at(tick.vsync);
         let animation = self.compositor.latch_animations(tick.vsync);
         let overlay_changed = self.compositor.latch_overlay(applied);
         Ok(self.current().map(|frame| LatchedFrame {
             frame,
             changed: scrolled || animation.changed || overlay_changed,
-            animating: animation.running || repeat,
+            animating: animation.running || repeat || scroll_animating,
             repaints,
         }))
     }

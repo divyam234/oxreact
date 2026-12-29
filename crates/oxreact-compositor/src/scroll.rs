@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: MIT
 
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use oxreact_paint::{HitSnapshot, PropertyTrees, ScrollNode};
 use oxreact_types::{
     DocumentNode, Point, ScrollOffset, fragment::OverscrollBehavior, host::DeltaMode,
 };
+
+const LINE_SCROLL_PX: f64 = 100.0;
+const PAGE_SCROLL_FACTOR: f64 = 0.875;
+const SMOOTH_TAU_SECS: f64 = 0.055;
+const SMOOTH_EPSILON_PX: f32 = 0.25;
+const FIRST_STEP_DT: Duration = Duration::from_millis(12);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Offset {
@@ -22,10 +32,25 @@ impl From<&ScrollNode> for Offset {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SmoothScroll {
+    current: Point,
+    target: Point,
+    generation: u64,
+    last_step: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScrollLatch {
+    pub changed: bool,
+    pub animating: bool,
+}
+
 #[derive(Debug, Default)]
 struct State {
     current: BTreeMap<DocumentNode, Offset>,
     presented: BTreeMap<DocumentNode, Offset>,
+    animations: BTreeMap<DocumentNode, SmoothScroll>,
     echo: Vec<ScrollOffset>,
 }
 
@@ -42,6 +67,17 @@ impl ScrollOffsets {
         delta: [f64; 2],
         mode: DeltaMode,
     ) -> bool {
+        self.wheel_at(snapshot, chain, delta, mode, Instant::now())
+    }
+
+    pub fn wheel_at(
+        &self,
+        snapshot: &HitSnapshot,
+        chain: &[DocumentNode],
+        delta: [f64; 2],
+        mode: DeltaMode,
+        now: Instant,
+    ) -> bool {
         let mut state = self.0.lock().unwrap();
         let mut changed = false;
         let mut remainder = delta;
@@ -54,7 +90,26 @@ impl ScrollOffsets {
             else {
                 continue;
             };
-            changed |= wheel_node(node, &mut state.current, &mut remainder, mode);
+            match mode {
+                DeltaMode::Pixel => {
+                    let state = &mut *state;
+                    if wheel_node(node, &mut state.current, &mut remainder, mode) {
+                        state.animations.remove(&owner);
+                        changed = true;
+                    }
+                }
+                DeltaMode::Line | DeltaMode::Page => {
+                    let state = &mut *state;
+                    changed |= wheel_smooth_node(
+                        node,
+                        &mut state.current,
+                        &mut state.animations,
+                        &mut remainder,
+                        mode,
+                        now,
+                    );
+                }
+            }
             if remainder == [0.0; 2] {
                 break;
             }
@@ -93,6 +148,7 @@ impl ScrollOffsets {
             return false;
         }
         *position = next;
+        state.animations.remove(&node.owner);
         state.current.insert(
             node.owner,
             Offset {
@@ -104,10 +160,68 @@ impl ScrollOffsets {
     }
 
     pub(crate) fn latch(&self, scrolls: &mut [ScrollNode]) -> bool {
+        self.latch_at(scrolls, Instant::now()).changed
+    }
+
+    pub(crate) fn latch_at(&self, scrolls: &mut [ScrollNode], now: Instant) -> ScrollLatch {
         let mut state = self.0.lock().unwrap();
         let mut changed = false;
+        let mut animating = false;
         for scroll in scrolls.iter_mut().skip(1) {
             let document = Offset::from(&*scroll);
+            if let Some(mut anim) = state.animations.get(&scroll.owner).copied() {
+                if document.generation > anim.generation {
+                    state.animations.remove(&scroll.owner);
+                } else {
+                    let old_cur = clamped(scroll, anim.current);
+                    let target = clamped(scroll, anim.target);
+                    let dt = match anim.last_step {
+                        None => FIRST_STEP_DT,
+                        Some(prev) => now
+                            .saturating_duration_since(prev)
+                            .clamp(Duration::from_millis(1), Duration::from_millis(50)),
+                    };
+                    let alpha = (1.0 - (-dt.as_secs_f64() / SMOOTH_TAU_SECS).exp()) as f32;
+                    let step_axis = |cur: f32, dst: f32| {
+                        let diff = dst - cur;
+                        if diff.abs() <= SMOOTH_EPSILON_PX {
+                            return dst;
+                        }
+                        let next = cur + diff * alpha;
+                        if (dst - next).abs() <= SMOOTH_EPSILON_PX {
+                            dst
+                        } else {
+                            next
+                        }
+                    };
+                    let next = clamped(
+                        scroll,
+                        Point {
+                            x: step_axis(old_cur.x, target.x),
+                            y: step_axis(old_cur.y, target.y),
+                        },
+                    );
+                    anim.current = next;
+                    anim.target = target;
+                    anim.last_step = Some(now);
+                    if next != old_cur {
+                        anim.generation = anim.generation.saturating_add(1);
+                        state.current.insert(
+                            scroll.owner,
+                            Offset {
+                                point: next,
+                                generation: anim.generation,
+                            },
+                        );
+                    }
+                    if next == target {
+                        state.animations.remove(&scroll.owner);
+                    } else {
+                        state.animations.insert(scroll.owner, anim);
+                        animating = true;
+                    }
+                }
+            }
             if let Some(&offset) = state.current.get(&scroll.owner)
                 && offset.generation >= document.generation
             {
@@ -127,7 +241,7 @@ impl ScrollOffsets {
             }
             changed |= document != resolved;
         }
-        changed
+        ScrollLatch { changed, animating }
     }
 
     pub(crate) fn presented_offset(&self, owner: DocumentNode, generation: u64) -> Option<Point> {
@@ -211,10 +325,10 @@ fn wheel_node(
     let limit = node.offset_limits();
     let units = match mode {
         DeltaMode::Pixel => [1.0; 2],
-        DeltaMode::Line => [40.0; 2],
+        DeltaMode::Line => [LINE_SCROLL_PX; 2],
         DeltaMode::Page => [
-            f64::from(node.scrollport.size.width).max(1.0),
-            f64::from(node.scrollport.size.height).max(1.0),
+            (f64::from(node.scrollport.size.width) * PAGE_SCROLL_FACTOR).max(1.0),
+            (f64::from(node.scrollport.size.height) * PAGE_SCROLL_FACTOR).max(1.0),
         ],
     };
     for axis in 0..2 {
@@ -249,6 +363,98 @@ fn wheel_node(
         Offset {
             point: after,
             generation: saved.generation + 1,
+        },
+    );
+    true
+}
+
+fn wheel_smooth_node(
+    node: &ScrollNode,
+    offsets: &mut BTreeMap<DocumentNode, Offset>,
+    animations: &mut BTreeMap<DocumentNode, SmoothScroll>,
+    remaining: &mut [f64; 2],
+    mode: DeltaMode,
+    _now: Instant,
+) -> bool {
+    let existing_anim = animations
+        .get(&node.owner)
+        .copied()
+        .filter(|anim| anim.generation >= node.generation);
+    let saved = offsets
+        .get(&node.owner)
+        .copied()
+        .filter(|offset| offset.generation >= node.generation)
+        .unwrap_or_else(|| Offset::from(node));
+    let cur = clamped(node, existing_anim.map_or(saved.point, |anim| anim.current));
+    let base_gen = existing_anim.map_or(saved.generation, |anim| anim.generation.max(saved.generation));
+    let mut target = clamped(node, existing_anim.map_or(cur, |anim| anim.target));
+    let limit = node.offset_limits();
+    let units = match mode {
+        DeltaMode::Pixel => [1.0; 2],
+        DeltaMode::Line => [LINE_SCROLL_PX; 2],
+        DeltaMode::Page => [
+            (f64::from(node.scrollport.size.width) * PAGE_SCROLL_FACTOR).max(1.0),
+            (f64::from(node.scrollport.size.height) * PAGE_SCROLL_FACTOR).max(1.0),
+        ],
+    };
+    let cur_arr = [cur.x, cur.y];
+    let mut target_arr = [target.x, target.y];
+    let mut target_changed = false;
+    for axis in 0..2 {
+        if !node.axes[axis] || remaining[axis] == 0.0 {
+            continue;
+        }
+        if !node.wheel_axes[axis] {
+            if node.overscroll[axis] != OverscrollBehavior::Auto {
+                remaining[axis] = 0.0;
+            }
+            continue;
+        }
+        let delta_px = remaining[axis] * units[axis];
+        let base = if f64::from(target_arr[axis] - cur_arr[axis]) * delta_px < 0.0 {
+            f64::from(cur_arr[axis])
+        } else {
+            f64::from(target_arr[axis])
+        };
+        let desired = base + delta_px;
+        let [min, max] = limit[axis].map(f64::from);
+        let next = desired.clamp(min, max);
+        if next as f32 != target_arr[axis] {
+            target_arr[axis] = next as f32;
+            target_changed = true;
+        }
+        remaining[axis] = if node.overscroll[axis] == OverscrollBehavior::Auto {
+            (desired - next) / units[axis]
+        } else {
+            0.0
+        };
+    }
+    target = Point {
+        x: target_arr[0],
+        y: target_arr[1],
+    };
+    if !target_changed || base_gen == u64::MAX {
+        return false;
+    }
+    if target == cur {
+        animations.remove(&node.owner);
+        return false;
+    }
+    let next_gen = base_gen + 1;
+    animations.insert(
+        node.owner,
+        SmoothScroll {
+            current: cur,
+            target,
+            generation: next_gen,
+            last_step: existing_anim.and_then(|anim| anim.last_step),
+        },
+    );
+    offsets.insert(
+        node.owner,
+        Offset {
+            point: cur,
+            generation: next_gen,
         },
     );
     true
@@ -443,5 +649,142 @@ mod tests {
                 generation: 2,
             }]
         );
+    }
+
+    #[test]
+    fn line_wheel_animates_smoothly_and_settles_at_100px() {
+        let scroll = ScrollOffsets::default();
+        let mut nodes = [scroll_node_for_test(0, 20.0), scroll_node_for_test(1, 520.0)];
+        let start = Instant::now();
+        {
+            let mut guard = scroll.0.lock().unwrap();
+            let state = &mut *guard;
+            assert!(wheel_smooth_node(
+                &nodes[1],
+                &mut state.current,
+                &mut state.animations,
+                &mut [0.0, 1.0],
+                DeltaMode::Line,
+                start,
+            ));
+        }
+
+        let mut now = start;
+        let first = scroll.latch_at(&mut nodes, now);
+        assert!(first.changed && first.animating);
+        assert!(nodes[1].initial_offset.y > 0.0 && nodes[1].initial_offset.y < 100.0);
+
+        let mut prev_y = nodes[1].initial_offset.y;
+        let mut settled = false;
+        for _ in 0..60 {
+            now += Duration::from_millis(13);
+            let step = scroll.latch_at(&mut nodes, now);
+            assert!(nodes[1].initial_offset.y >= prev_y);
+            prev_y = nodes[1].initial_offset.y;
+            if !step.animating {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(nodes[1].initial_offset.y, 100.0);
+    }
+
+    #[test]
+    fn smooth_wheel_accumulates_and_reverses_from_current_offset() {
+        let scroll = ScrollOffsets::default();
+        let mut nodes = [scroll_node_for_test(0, 20.0), scroll_node_for_test(1, 520.0)];
+        let mut now = Instant::now();
+        {
+            let mut guard = scroll.0.lock().unwrap();
+            let state = &mut *guard;
+            assert!(wheel_smooth_node(
+                &nodes[1],
+                &mut state.current,
+                &mut state.animations,
+                &mut [0.0, 1.0],
+                DeltaMode::Line,
+                now,
+            ));
+            assert!(wheel_smooth_node(
+                &nodes[1],
+                &mut state.current,
+                &mut state.animations,
+                &mut [0.0, 1.0],
+                DeltaMode::Line,
+                now,
+            ));
+            assert_eq!(state.animations[&nodes[1].owner].target.y, 200.0);
+        }
+        let step = scroll.latch_at(&mut nodes, now);
+        assert!(step.changed && step.animating);
+        let mid_y = nodes[1].initial_offset.y;
+        assert!(mid_y > 0.0 && mid_y < 100.0);
+
+        now += Duration::from_millis(13);
+        {
+            let mut guard = scroll.0.lock().unwrap();
+            let state = &mut *guard;
+            assert!(wheel_smooth_node(
+                &nodes[1],
+                &mut state.current,
+                &mut state.animations,
+                &mut [0.0, -1.0],
+                DeltaMode::Line,
+                now,
+            ));
+            assert_eq!(state.animations[&nodes[1].owner].target.y, 0.0);
+        }
+        let rev = scroll.latch_at(&mut nodes, now);
+        assert!(rev.changed);
+        assert!(nodes[1].initial_offset.y < mid_y);
+    }
+
+    #[test]
+    fn programmatic_scroll_and_scrollbar_cancel_smooth_animation() {
+        let scroll = ScrollOffsets::default();
+        let mut nodes = [scroll_node_for_test(0, 20.0), scroll_node_for_test(1, 520.0)];
+        let start = Instant::now();
+        {
+            let mut guard = scroll.0.lock().unwrap();
+            let state = &mut *guard;
+            assert!(wheel_smooth_node(
+                &nodes[1],
+                &mut state.current,
+                &mut state.animations,
+                &mut [0.0, 1.0],
+                DeltaMode::Line,
+                start,
+            ));
+        }
+        let step = scroll.latch_at(&mut nodes, start);
+        assert!(step.animating);
+        nodes[1].initial_offset.y = 300.0;
+        nodes[1].generation += 1;
+        let canceled = scroll.latch_at(&mut nodes, start + Duration::from_millis(13));
+        assert!(!canceled.animating);
+        assert_eq!(nodes[1].initial_offset.y, 300.0);
+
+        {
+            let mut guard = scroll.0.lock().unwrap();
+            let state = &mut *guard;
+            assert!(wheel_smooth_node(
+                &nodes[1],
+                &mut state.current,
+                &mut state.animations,
+                &mut [0.0, 1.0],
+                DeltaMode::Line,
+                start,
+            ));
+        }
+        assert!(scroll.scrollbar(
+            &nodes[1],
+            oxreact_paint::ScrollAxis::Vertical,
+            50.0,
+            false,
+        ));
+        let dragged = scroll.latch_at(&mut nodes, start + Duration::from_millis(26));
+        assert!(!dragged.animating);
+        assert_eq!(nodes[1].initial_offset.y, 50.0);
     }
 }

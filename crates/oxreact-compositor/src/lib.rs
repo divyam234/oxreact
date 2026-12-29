@@ -501,12 +501,19 @@ impl Compositor {
 
     /// Apply pending scroll offsets to the retained frame at the render latch.
     pub fn latch_scroll(&mut self) -> bool {
-        let changed = self
+        self.latch_scroll_at(Instant::now()).0
+    }
+
+    /// Apply pending scroll offsets and advance active smooth wheel animations.
+    /// Returns `(changed, animating)`.
+    pub fn latch_scroll_at(&mut self, now: Instant) -> (bool, bool) {
+        let latch = self
             .current
             .as_mut()
-            .is_some_and(|frame| self.scroll.latch(&mut frame.frame.property_trees.scrolls));
-        self.presentation_dirty |= changed;
-        changed
+            .map(|frame| self.scroll.latch_at(&mut frame.frame.property_trees.scrolls, now))
+            .unwrap_or_default();
+        self.presentation_dirty |= latch.changed;
+        (latch.changed, latch.animating)
     }
 
     pub fn set_scrollbar_targets(

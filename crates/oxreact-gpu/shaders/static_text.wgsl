@@ -53,8 +53,17 @@ struct Vertex {
 fn vertex(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) index: u32) -> Vertex {
     let corners = array(vec2f(0.0, 0.0), vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
     let bounds = items[index].bounds;
-    let point = bounds.xy + corners[vertex_id] * bounds.zw;
-    let world = transforms[items[index].flags.x].forward * vec4f(point, 0.0, 1.0);
+    let tx = items[index].flags.x;
+    var world: vec4f;
+    if (items[index].flags.w & 1u) == 0u {
+        let origin_world = (transforms[tx].forward * vec4f(bounds.xy, 0.0, 1.0)).xy;
+        let origin_dev = floor(origin_world * viewport.scale + 0.5);
+        let pos_dev = origin_dev + corners[vertex_id] * items[index].texels.zw;
+        world = vec4f(pos_dev / viewport.scale, 0.0, 1.0);
+    } else {
+        let point = bounds.xy + corners[vertex_id] * bounds.zw;
+        world = transforms[tx].forward * vec4f(point, 0.0, 1.0);
+    }
     let local_world = world.xy - viewport.origin * (world.w / viewport.scale);
     let ndc = local_world * (vec2f(2.0, -2.0) / viewport.css_size) + vec2f(-world.w, world.w);
     return Vertex(vec4f(ndc, 0.0, world.w), index);
@@ -170,7 +179,12 @@ fn draw_text(in: Vertex) -> @location(0) vec4f {
     let texels = items[idx].texels;
     let sample_rect = items[idx].sample_rect;
     let texel = texel_center(texels, sample_rect.xy + uv * sample_rect.zw);
-    let cov_r = textureSampleLevel(image, linear_sampler, texel / vec2f(textureDimensions(image)), 0.0).r;
+    var cov_r: f32;
+    if (flags.w & 1u) == 0u {
+        cov_r = textureLoad(image, vec2i(floor(texel)), 0).r;
+    } else {
+        cov_r = textureSampleLevel(image, linear_sampler, texel / vec2f(textureDimensions(image)), 0.0).r;
+    }
     let color = items[idx].colors[0];
     let coverage = text_coverage(cov_r, color.rgb);
     return premul(color) * (coverage * clip);
