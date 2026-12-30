@@ -510,10 +510,18 @@ impl Compositor {
         let latch = self
             .current
             .as_mut()
-            .map(|frame| self.scroll.latch_at(&mut frame.frame.property_trees.scrolls, now))
+            .map(|frame| {
+                let scale = frame.viewport.scale;
+                self.scroll
+                    .latch_at_scale(&mut frame.frame.property_trees.scrolls, now, scale)
+            })
             .unwrap_or_default();
         self.presentation_dirty |= latch.changed;
         (latch.changed, latch.animating)
+    }
+
+    pub fn is_scroll_animating(&self) -> bool {
+        self.scroll.is_animating()
     }
 
     pub fn set_scrollbar_targets(

@@ -82,6 +82,7 @@ pub(crate) struct SharedPlayerState {
     pub events: Mutex<VecDeque<VideoEvent>>,
     pub stats: Mutex<VideoStats>,
     pub video_size: Mutex<[u32; 2]>,
+    pub target_size_packed: AtomicU64,
     pub duration: Mutex<f64>,
     pub current_time: Mutex<f64>,
     pub paused: AtomicBool,
@@ -95,6 +96,7 @@ impl SharedPlayerState {
             events: Mutex::new(VecDeque::new()),
             stats: Mutex::new(VideoStats::default()),
             video_size: Mutex::new([0, 0]),
+            target_size_packed: AtomicU64::new(0),
             duration: Mutex::new(0.0),
             current_time: Mutex::new(0.0),
             paused: AtomicBool::new(true),
@@ -431,6 +433,22 @@ fn configure_mpv_options(lib: &'static MpvLib, mpv: *mut mpv_handle, is_audio_on
             lib.set_option_str(mpv, "vo", "libmpv");
             lib.set_option_str(mpv, "hwdec", "vaapi,auto-safe");
             lib.set_option_str(mpv, "gpu-hwdec-interop", "auto");
+            // Desktop color-management & HDR tone-mapping matching sRGB/2.2 displays.
+            lib.set_option_str(mpv, "target-prim", "bt.709");
+            lib.set_option_str(mpv, "target-trc", "gamma2.2");
+            lib.set_option_str(mpv, "video-output-levels", "full");
+            lib.set_option_str(mpv, "tone-mapping", "bt.2390");
+            lib.set_option_str(mpv, "gamut-mapping-mode", "perceptual");
+            lib.set_option_str(mpv, "hdr-compute-peak", "auto");
+            lib.set_option_str(mpv, "dither-depth", "auto");
+            lib.set_option_str(mpv, "background-color", "#000000");
+            lib.set_option_str(mpv, "keepaspect", "yes");
+            // Crisp full-viewport subtitle rasterization.
+            lib.set_option_str(mpv, "sub-hinting", "light");
+            lib.set_option_str(mpv, "sub-use-margins", "yes");
+            lib.set_option_str(mpv, "blend-subtitles", "no");
+            lib.set_option_str(mpv, "sub-scale-by-window", "yes");
+            lib.set_option_str(mpv, "sub-scale-with-window", "yes");
         }
     }
 }
@@ -500,8 +518,11 @@ fn run_player_thread(
     state.stats.lock().unwrap().backend = backend.name().to_owned();
 
     let mut target_size: [u32; 2] = [0, 0];
+    let mut force_rerender = false;
     let mut last_time_emit = Instant::now() - Duration::from_secs(1);
     let mut last_stats_refresh = Instant::now() - Duration::from_secs(1);
+    let mut last_emitted_pos: Option<(f64, f64)> = None;
+    let mut stats_refreshed_while_paused = false;
     let mut metadata_sent = false;
     let mut last_video_size: [u32; 2] = [0, 0];
     let mut running = true;
@@ -511,12 +532,15 @@ fn run_player_thread(
             match cmd {
                 Command::Load(url) => {
                     metadata_sent = false;
+                    last_emitted_pos = None;
+                    stats_refreshed_while_paused = false;
                     state.ended.store(false, Ordering::Release);
                     unsafe {
                         lib.cmd(mpv, &["loadfile", &url, "replace"]);
                     }
                 }
                 Command::Play => {
+                    stats_refreshed_while_paused = false;
                     state.ended.store(false, Ordering::Release);
                     unsafe { lib.set_prop_flag(mpv, "pause", false) };
                 }
@@ -524,6 +548,8 @@ fn run_player_thread(
                     unsafe { lib.set_prop_flag(mpv, "pause", true) };
                 }
                 Command::Seek(seconds) => {
+                    last_emitted_pos = None;
+                    stats_refreshed_while_paused = false;
                     let s = format!("{:.3}", seconds.max(0.0));
                     unsafe { lib.cmd_async(mpv, &["seek", &s, "absolute", "exact"]) };
                 }
@@ -554,18 +580,30 @@ fn run_player_thread(
                     }
                 },
                 Command::SetSubtitleStyle(style) => {
-                    let size = style.font_size_px.clamp(10.0, 72.0) * 2.2;
+                    let size = style.font_size_px.clamp(10.0, 72.0) * 1.6;
                     let opacity = style.bg_opacity.clamp(0.0, 1.0);
-                    let bg = format!("0/0/0/{opacity:.3}");
                     unsafe {
                         lib.set_prop_double(mpv, "sub-font-size", size);
-                        lib.set_prop_str(mpv, "sub-back-color", &bg);
-                        lib.set_prop_str(mpv, "sub-border-style", "background-box");
-                        lib.set_prop_str(mpv, "sub-border-size", "0");
+                        if opacity <= 0.01 {
+                            lib.set_prop_str(mpv, "sub-border-style", "outline-and-shadow");
+                            lib.set_prop_str(mpv, "sub-border-size", "2.2");
+                            lib.set_prop_str(mpv, "sub-back-color", "0/0/0/0.600");
+                        } else {
+                            let bg = format!("0/0/0/{opacity:.3}");
+                            lib.set_prop_str(mpv, "sub-back-color", &bg);
+                            lib.set_prop_str(mpv, "sub-border-style", "background-box");
+                            lib.set_prop_str(mpv, "sub-border-size", "4");
+                        }
+                    }
+                    if !render_ctx.is_null() && last_video_size[0] > 0 && last_video_size[1] > 0 {
+                        force_rerender = true;
                     }
                 }
                 Command::SetTargetSize(size) => {
-                    target_size = size;
+                    if size != target_size {
+                        target_size = size;
+                        force_rerender = true;
+                    }
                 }
                 Command::Shutdown => {
                     running = false;
@@ -609,6 +647,8 @@ fn run_player_thread(
                     last_video_size = [w, h];
                     let (audio_tracks, text_tracks) = unsafe { lib.read_tracks(mpv) };
                     metadata_sent = true;
+                    last_emitted_pos = None;
+                    stats_refreshed_while_paused = false;
                     state.push_event(
                         VideoEvent::LoadedMetadata {
                             duration,
@@ -659,6 +699,8 @@ fn run_player_thread(
                 MPV_EVENT_PLAYBACK_RESTART => {
                     let pos = unsafe { lib.get_prop_double(mpv, "time-pos") }.unwrap_or(0.0);
                     *state.current_time.lock().unwrap() = pos;
+                    last_emitted_pos = None;
+                    stats_refreshed_while_paused = false;
                     state.push_event(VideoEvent::Seeked { current_time: pos }, &*wake.event_wake);
                     if !state.paused.load(Ordering::Acquire) {
                         state.push_event(VideoEvent::Playing, &*wake.event_wake);
@@ -775,41 +817,69 @@ fn run_player_thread(
             break;
         }
 
-        // Throttled TimeUpdate (~4 Hz) and Stats (~1 Hz).
+        // Throttled TimeUpdate (~4 Hz while playing; only on pos/dur change while paused)
+        // and Stats (~1 Hz while playing; once while paused).
         let now = Instant::now();
-        if metadata_sent && now.duration_since(last_time_emit) >= Duration::from_millis(250) {
+        let is_paused = state.paused.load(Ordering::Acquire);
+        if !is_paused {
+            stats_refreshed_while_paused = false;
+        }
+        let check_time_update = metadata_sent
+            && (if is_paused {
+                last_emitted_pos.is_none()
+                    || now.duration_since(last_time_emit) >= Duration::from_millis(250)
+            } else {
+                now.duration_since(last_time_emit) >= Duration::from_millis(250)
+            });
+        if check_time_update {
             let pos = unsafe { lib.get_prop_double(mpv, "time-pos") }.unwrap_or(0.0);
             let dur = unsafe { lib.get_prop_double(mpv, "duration") }
                 .unwrap_or_else(|| *state.duration.lock().unwrap());
-            let cache_end = unsafe { lib.get_prop_double(mpv, "demuxer-cache-time") }.unwrap_or(pos);
-            *state.current_time.lock().unwrap() = pos;
-            *state.duration.lock().unwrap() = dur;
-            state.push_event(
-                VideoEvent::TimeUpdate {
-                    current_time: pos,
-                    duration: dur,
-                    buffered_end: cache_end,
-                },
-                &*wake.event_wake,
-            );
+            let changed = last_emitted_pos
+                .is_none_or(|(p, d)| (pos - p).abs() > 1e-3 || (dur - d).abs() > 1e-3);
+            if !is_paused || changed {
+                let cache_end =
+                    unsafe { lib.get_prop_double(mpv, "demuxer-cache-time") }.unwrap_or(pos);
+                *state.current_time.lock().unwrap() = pos;
+                *state.duration.lock().unwrap() = dur;
+                state.push_event(
+                    VideoEvent::TimeUpdate {
+                        current_time: pos,
+                        duration: dur,
+                        buffered_end: cache_end,
+                    },
+                    &*wake.event_wake,
+                );
+                last_emitted_pos = Some((pos, dur));
+            }
             last_time_emit = now;
         }
-        if metadata_sent && now.duration_since(last_stats_refresh) >= Duration::from_secs(1) {
+        if metadata_sent
+            && now.duration_since(last_stats_refresh) >= Duration::from_secs(1)
+            && (!is_paused || !stats_refreshed_while_paused)
+        {
             refresh_stats(lib, mpv, &backend, last_video_size, &state);
             last_stats_refresh = now;
+            if is_paused {
+                stats_refreshed_while_paused = true;
+            }
         }
 
         // Sleep until a callback or command wakes us, or ~250ms while playing for TimeUpdate.
-        let timeout = if !state.paused.load(Ordering::Acquire) {
+        let timeout = if force_rerender {
+            Duration::ZERO
+        } else if !state.paused.load(Ordering::Acquire) {
             Duration::from_millis(250)
         } else {
             Duration::from_millis(500)
         };
         let woke = wake.wait_and_take(timeout);
 
-        if woke.render_pending && !render_ctx.is_null() {
+        if (woke.render_pending || force_rerender) && !render_ctx.is_null() {
             let flags = unsafe { (lib.render_context_update)(render_ctx) };
-            if (flags & MPV_RENDER_UPDATE_FRAME) != 0 {
+            let need_render = (flags & MPV_RENDER_UPDATE_FRAME) != 0 || force_rerender;
+            force_rerender = false;
+            if need_render {
                 let size = pick_render_size(last_video_size, target_size);
                 let use_dmabuf = dmabuf_enabled.load(Ordering::Acquire);
                 if size[0] > 0
@@ -840,6 +910,8 @@ fn run_player_thread(
 }
 
 fn pick_render_size(video: [u32; 2], target: [u32; 2]) -> [u32; 2] {
+    const MAX_W: f64 = 3840.0;
+    const MAX_H: f64 = 2160.0;
     let [vw, vh] = video;
     if vw == 0 || vh == 0 {
         return [0, 0];
@@ -848,10 +920,16 @@ fn pick_render_size(video: [u32; 2], target: [u32; 2]) -> [u32; 2] {
     if tw == 0 || th == 0 {
         return [vw.min(1920), vh.min(1080)];
     }
-    let scale = (tw as f64 / vw as f64).min(th as f64 / vh as f64).min(1.0);
-    let w = ((vw as f64 * scale).round() as u32).max(2) & !1;
-    let h = ((vh as f64 * scale).round() as u32).max(2) & !1;
-    [w, h]
+    let fw = tw as f64;
+    let fh = th as f64;
+    if fw > MAX_W || fh > MAX_H {
+        let scale = (MAX_W / fw).min(MAX_H / fh);
+        return [
+            ((fw * scale).round() as u32).max(2),
+            ((fh * scale).round() as u32).max(2),
+        ];
+    }
+    [tw.max(2), th.max(2)]
 }
 
 fn render_one_frame(
@@ -877,7 +955,7 @@ fn render_one_frame(
                             fbo,
                             w: size[0] as c_int,
                             h: size[1] as c_int,
-                            internal_format: 0,
+                            internal_format: crate::egl_gl::GL_RGBA8_INTERNAL_FORMAT,
                         };
                         let mut flip_y: c_int = 0;
                         let mut block: c_int = 0;
@@ -926,7 +1004,7 @@ fn render_one_frame(
                 fbo,
                 w: size[0] as c_int,
                 h: size[1] as c_int,
-                internal_format: 0,
+                internal_format: crate::egl_gl::GL_RGBA8_INTERNAL_FORMAT,
             };
             let mut flip_y: c_int = 0;
             let mut block: c_int = 0;
@@ -1062,4 +1140,29 @@ fn refresh_stats(
         }
     };
     *state.stats.lock().unwrap() = stats;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_render_size;
+
+    #[test]
+    fn pick_render_size_handles_zero_dimensions() {
+        assert_eq!(pick_render_size([0, 0], [1920, 1080]), [0, 0]);
+        assert_eq!(pick_render_size([1920, 800], [0, 0]), [1920, 800]);
+        assert_eq!(pick_render_size([3840, 2160], [0, 0]), [1920, 1080]);
+    }
+
+    #[test]
+    fn pick_render_size_preserves_exact_target_including_odd_and_upscale() {
+        assert_eq!(pick_render_size([1280, 534], [1920, 1080]), [1920, 1080]);
+        assert_eq!(pick_render_size([1920, 800], [937, 1007]), [937, 1007]);
+        assert_eq!(pick_render_size([1920, 1080], [1, 1]), [2, 2]);
+    }
+
+    #[test]
+    fn pick_render_size_caps_oversized_targets_proportionally() {
+        assert_eq!(pick_render_size([1920, 1080], [7680, 4320]), [3840, 2160]);
+        assert_eq!(pick_render_size([1920, 1080], [5000, 2000]), [3840, 1536]);
+    }
 }

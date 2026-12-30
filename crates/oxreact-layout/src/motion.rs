@@ -212,12 +212,18 @@ impl Projection<'_> {
                 value: animated_value(value, self.css, self.size)?,
                 easing,
             };
-            if let Some(last) = keyframes.last_mut().filter(|f| f.offset == offset) {
+            keyframes.push(frame);
+        }
+        keyframes.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        let mut deduped: Vec<AnimationKeyframe> = Vec::with_capacity(keyframes.len());
+        for frame in keyframes {
+            if let Some(last) = deduped.last_mut().filter(|f| f.offset == frame.offset) {
                 *last = frame;
             } else {
-                keyframes.push(frame);
+                deduped.push(frame);
             }
         }
+        let keyframes = deduped;
         if keyframes.first()?.offset != 0.0 || keyframes.last()?.offset != 1.0 {
             return None;
         }

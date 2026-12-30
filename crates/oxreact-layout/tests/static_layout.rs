@@ -1838,3 +1838,157 @@ fn iframe_viewports_match_chromium_replaced_box_sizes() {
     }
     assert!(!tree.nodes.values().any(|f| f.owner.raw() == hidden));
 }
+
+#[test]
+fn publishes_unsorted_keyframes_and_offloads_infinite_animation_to_compositor() {
+    use oxreact_types::{
+        engine::{FrameInput, MediaState},
+        render::{FrameTick, Viewport},
+    };
+    use std::time::{Duration, Instant};
+
+    let mut f = Fixture::new(
+        "
+        @keyframes pulse {
+          0%, 100% { opacity: 1; }
+          50% { opacity: 0.45; }
+        }
+        #dot {
+          display: block;
+          width: 6px;
+          height: 6px;
+          border-radius: 3px;
+          background: red;
+          animation: pulse 2.2s ease-in-out infinite;
+        }
+        ",
+    );
+    let dot = f.element(BODY, "div", &[("id", "dot")]);
+    let pack = f.pack();
+    let (resources, _rx) = oxreact_types::render::resource_channel();
+    let mut engine = StaticDocument::from_pack(
+        &pack,
+        Url::parse("https://app.test/index.html").unwrap(),
+        resources,
+    )
+    .unwrap();
+    let viewport = Viewport {
+        css: VIEWPORT,
+        device: [VIEWPORT.width as u32, VIEWPORT.height as u32],
+        scale: 1.0,
+        epoch: 1,
+    };
+    let t0 = Instant::now();
+    let input_at = |seq, vsync| FrameInput {
+        tick: FrameTick {
+            sequence: seq,
+            vsync,
+            present_at: vsync,
+            commit_deadline: vsync,
+            viewport,
+        },
+        media: MediaState::default(),
+        scroll: Default::default(),
+    };
+
+    engine.update_layout(&input_at(1, t0)).unwrap();
+    // Advance past animation start so Stylo transitions it from Pending/is_new to Running.
+    engine
+        .update_layout(&input_at(2, t0 + Duration::from_millis(100)))
+        .unwrap();
+    let (tree, _) = engine.snapshot();
+    let frag = find(tree, dot);
+    assert_eq!(frag.style.properties.animations.len(), 1);
+    let offsets: Vec<f32> = frag.style.properties.animations[0]
+        .keyframes
+        .iter()
+        .map(|k| k.offset)
+        .collect();
+    assert_eq!(offsets, vec![0.0, 0.5, 1.0]);
+    assert!(
+        !engine.needs_document_animation_tick(t0 + Duration::from_millis(100)),
+        "infinite opacity keyframes should be fully offloaded to the compositor"
+    );
+    let gen_after_running = tree.generation;
+    engine
+        .update_layout(&input_at(3, t0 + Duration::from_millis(200)))
+        .unwrap();
+    assert_eq!(
+        engine.snapshot().0.generation,
+        gen_after_running,
+        "idle/scroll update_layout should skip full rebuild when only compositor animation runs"
+    );
+}
+
+#[test]
+fn offloads_finite_compositor_keyframes_and_wakes_at_end() {
+    use oxreact_types::{
+        engine::{FrameInput, MediaState},
+        render::{FrameTick, Viewport},
+    };
+    use std::time::{Duration, Instant};
+
+    let mut f = Fixture::new(
+        "
+        @keyframes fade {
+          0% { opacity: 0; }
+          100% { opacity: 1; }
+        }
+        #box {
+          display: block;
+          width: 20px;
+          height: 20px;
+          background: red;
+          animation: fade 200ms linear 1 forwards;
+        }
+        ",
+    );
+    let _box_id = f.element(BODY, "div", &[("id", "box")]);
+    let pack = f.pack();
+    let (resources, _rx) = oxreact_types::render::resource_channel();
+    let mut engine = StaticDocument::from_pack(
+        &pack,
+        Url::parse("https://app.test/index.html").unwrap(),
+        resources,
+    )
+    .unwrap();
+    let viewport = Viewport {
+        css: VIEWPORT,
+        device: [VIEWPORT.width as u32, VIEWPORT.height as u32],
+        scale: 1.0,
+        epoch: 1,
+    };
+    let t0 = Instant::now();
+    let input_at = |seq, vsync| FrameInput {
+        tick: FrameTick {
+            sequence: seq,
+            vsync,
+            present_at: vsync,
+            commit_deadline: vsync,
+            viewport,
+        },
+        media: MediaState::default(),
+        scroll: Default::default(),
+    };
+
+    engine.update_layout(&input_at(1, t0)).unwrap();
+    engine
+        .update_layout(&input_at(2, t0 + Duration::from_millis(50)))
+        .unwrap();
+    let mid = t0 + Duration::from_millis(50);
+    assert!(
+        !engine.needs_document_animation_tick(mid),
+        "running finite opacity animation should offload to compositor"
+    );
+    let wakeup = engine
+        .next_document_animation_wakeup(mid)
+        .expect("finite opacity animation should schedule an end-boundary wakeup");
+    assert!(
+        wakeup >= Duration::from_millis(120) && wakeup <= Duration::from_millis(180),
+        "expected ~150ms wakeup, got {wakeup:?}"
+    );
+    assert!(
+        engine.needs_document_animation_tick(t0 + Duration::from_millis(210)),
+        "finite opacity animation should wake document thread once ended"
+    );
+}

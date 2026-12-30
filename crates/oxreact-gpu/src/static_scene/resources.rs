@@ -24,7 +24,7 @@ use crate::{Error, extent};
 
 #[derive(Clone, Debug)]
 pub(super) struct Placement {
-    texture: wgpu::Texture,
+    pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub rect: [u32; 4],
     slot: Option<(usize, AllocId)>,
@@ -184,6 +184,12 @@ impl Resources {
 
     pub fn video_epoch(&self) -> u64 {
         self.video_registry.as_ref().map_or(0, |r| r.epoch())
+    }
+
+    pub fn sync_video_target_size(&self, document: DocumentId, id: NodeId, size: [u32; 2]) {
+        if let Some(registry) = self.video_registry.as_ref() {
+            registry.set_target_size_if_changed(document, id, size);
+        }
     }
 
     pub fn video_placement(

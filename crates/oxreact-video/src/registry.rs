@@ -198,7 +198,18 @@ impl VideoSurfaceRegistry {
 
     pub fn set_target_size(&self, document: DocumentId, node: NodeId, size: [u32; 2]) {
         if let Some(p) = self.get(document, node) {
+            let packed = ((size[0] as u64) << 32) | (size[1] as u64);
+            p.state.target_size_packed.store(packed, Ordering::Release);
             p.send(Command::SetTargetSize(size));
+        }
+    }
+
+    pub fn set_target_size_if_changed(&self, document: DocumentId, node: NodeId, size: [u32; 2]) {
+        if let Some(p) = self.get(document, node) {
+            let packed = ((size[0] as u64) << 32) | (size[1] as u64);
+            if p.state.target_size_packed.swap(packed, Ordering::AcqRel) != packed {
+                p.send(Command::SetTargetSize(size));
+            }
         }
     }
 

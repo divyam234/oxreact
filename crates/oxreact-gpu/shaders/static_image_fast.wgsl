@@ -56,7 +56,8 @@ fn vertex(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) index:
     let sample_rect = items[index].sample_rect;
     let texel = sample_rect.xy + uv * sample_rect.zw;
     let texel_bounds = vec4f(texels.xy + 0.5, texels.xy + texels.zw - 0.5);
-    let mode = select(2u, 1u, (items[index].flags.w & 4u) != 0u);
+    let flags_w = items[index].flags.w;
+    let mode = select(2u, select(1u, 3u, (flags_w & 8u) != 0u), (flags_w & 4u) != 0u);
     return Vertex(
         vec4f(ndc, 0.0, world.w),
         texel,
@@ -69,6 +70,10 @@ fn vertex(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) index:
 fn draw_image_fast(in: Vertex) -> @location(0) vec4f {
     let mode = u32(in.mode_alpha.x);
     let clamped = clamp(in.texel, in.texel_bounds.xy, in.texel_bounds.zw);
+    if mode == 3u {
+        let exact = textureLoad(image, vec2i(floor(clamped)), 0);
+        return vec4f(exact.rgb, 1.0) * in.mode_alpha.y;
+    }
     let sample = select(clamped, floor(clamped * 16.0 + 1e-4) / 16.0, mode == 2u);
     let sampled = textureSampleLevel(image, linear_sampler, sample / vec2f(textureDimensions(image)), 0.0);
     return select(sampled, vec4f(sampled.rgb, 1.0), mode == 1u) * in.mode_alpha.y;

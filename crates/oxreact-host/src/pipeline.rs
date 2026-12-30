@@ -256,7 +256,7 @@ impl RenderPipeline {
         let bar_changed = self.bars.presented(&snapshot);
         let (hover, press) = self.bars.targets();
         self.compositor.set_scrollbar_targets(hover, press);
-        let boundary = if press.is_some() {
+        let boundary = if press.is_some() || self.compositor.is_scroll_animating() {
             None
         } else {
             self.mouse.boundary_update(&snapshot, time)

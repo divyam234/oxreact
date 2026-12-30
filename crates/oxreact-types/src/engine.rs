@@ -186,6 +186,14 @@ pub trait DocumentEngine {
         false
     }
 
+    fn needs_document_animation_tick(&self, _now: Instant) -> bool {
+        self.has_running_animations()
+    }
+
+    fn next_document_animation_wakeup(&self, _now: Instant) -> Option<Duration> {
+        None
+    }
+
     fn take_animation_events(&mut self) -> Vec<AnimationEvent> {
         Vec::new()
     }

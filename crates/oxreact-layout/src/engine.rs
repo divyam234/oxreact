@@ -563,6 +563,67 @@ impl<'pack> StaticDocument<'pack> {
             .set_viewport_scrollbars(&mut self.document, gutter);
     }
 
+    fn animation_schedule(&self, now: Instant) -> oxreact_mirror::AnimationSchedule {
+        if self.snapshot.generation == 0 {
+            return oxreact_mirror::AnimationSchedule {
+                immediate: self.document.has_running_animations(),
+                next_wakeup: None,
+            };
+        }
+        let now_secs = self.time_origin.map_or_else(
+            || self.document.animation_now(),
+            |origin| {
+                now.saturating_duration_since(origin)
+                    .as_secs_f64()
+                    .max(self.document.animation_now())
+            },
+        );
+        let fragment_has_compositor_prop = |id: NodeId, prop: style::properties::LonghandId| {
+            use oxreact_types::fragment::AnimatedValue;
+            use style::properties::LonghandId;
+            self.snapshot.nodes.values().any(|f| {
+                f.owner == id
+                    && f.style.properties.animations.iter().any(|track| {
+                        matches!(
+                            (prop, track.keyframes.first().map(|k| &k.value)),
+                            (LonghandId::Transform, Some(AnimatedValue::Transform(_)))
+                                | (LonghandId::Opacity, Some(AnimatedValue::Opacity(_)))
+                                | (LonghandId::Filter, Some(AnimatedValue::Filter(_)))
+                        )
+                    })
+            })
+        };
+        self.document.document_animation_schedule(
+            now_secs,
+            |id, prop_id| {
+                matches!(
+                    prop_id,
+                    style::properties::PropertyDeclarationId::Longhand(
+                        lh @ (style::properties::LonghandId::Transform
+                            | style::properties::LonghandId::Opacity
+                            | style::properties::LonghandId::Filter)
+                    ) if fragment_has_compositor_prop(id, lh)
+                )
+            },
+            |id, name| {
+                let Some(rule) = self.cascade.keyframes(&self.document, id, name) else {
+                    return false;
+                };
+                !rule.properties_changed.is_empty()
+                    && rule.properties_changed.iter().all(|prop| {
+                        matches!(
+                            prop,
+                            style::properties::PropertyDeclarationId::Longhand(
+                                lh @ (style::properties::LonghandId::Transform
+                                    | style::properties::LonghandId::Opacity
+                                    | style::properties::LonghandId::Filter)
+                            ) if fragment_has_compositor_prop(id, lh)
+                        )
+                    })
+            },
+        )
+    }
+
     fn advance_animation_time(&mut self, input: &FrameInput<'_>) -> (Instant, bool) {
         let origin = *self.time_origin.get_or_insert(input.tick.vsync);
         let animated = self.document.set_animation_time(
@@ -915,7 +976,8 @@ impl DocumentEngine for StaticDocument<'_> {
         self.start_image_sources();
         self.collect_fonts();
         self.changed |= self.image_loads.complete(self.layout.images_mut());
-        let (origin, animated) = self.advance_animation_time(input);
+        let (origin, any_running) = self.advance_animation_time(input);
+        let animated = any_running && self.animation_schedule(input.tick.vsync).immediate;
         let viewport = input.tick.viewport;
         let layout_input = (viewport, input.media);
         if !animated && !self.changed && self.layout_input == Some(layout_input) {
@@ -1422,6 +1484,14 @@ impl DocumentEngine for StaticDocument<'_> {
 
     fn has_running_animations(&self) -> bool {
         self.document.has_running_animations()
+    }
+
+    fn needs_document_animation_tick(&self, now: Instant) -> bool {
+        self.animation_schedule(now).immediate
+    }
+
+    fn next_document_animation_wakeup(&self, now: Instant) -> Option<std::time::Duration> {
+        self.animation_schedule(now).next_wakeup
     }
 
     fn take_animation_events(&mut self) -> Vec<AnimationEvent> {

@@ -19,6 +19,7 @@ mod forms;
 mod replay;
 pub use forms::{InputKind, TextEdit};
 mod motion;
+pub use motion::AnimationSchedule;
 #[allow(unsafe_code)]
 mod stylo;
 

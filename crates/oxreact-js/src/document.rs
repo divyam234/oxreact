@@ -1765,7 +1765,7 @@ impl Realm {
                     Some(FrameRequest::Invalidation)
                 } else if !bridge.scroll_delivery.is_empty() {
                     Some(FrameRequest::Scroll)
-                } else if bridge.engine.has_running_animations() {
+                } else if bridge.engine.needs_document_animation_tick((self.clock)()) {
                     Some(FrameRequest::Animation)
                 } else {
                     None

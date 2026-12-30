@@ -38,7 +38,17 @@ impl std::fmt::Debug for Motion {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnimationSchedule {
+    pub immediate: bool,
+    pub next_wakeup: Option<std::time::Duration>,
+}
+
 impl Document {
+    pub fn animation_now(&self) -> f64 {
+        self.motion.now
+    }
+
     pub fn set_animation_time(&mut self, seconds: f64) -> bool {
         if seconds <= self.motion.now {
             return false;
@@ -54,6 +64,101 @@ impl Document {
             .read()
             .values()
             .any(ElementAnimationSet::needs_animation_ticks)
+    }
+
+    /// Computes whether the document thread needs an immediate animation tick
+    /// or a future boundary wakeup for running transitions and CSS `@keyframes`
+    /// animations fully handled by the compositor.
+    pub fn document_animation_schedule(
+        &self,
+        now: f64,
+        mut is_transition_compositor_only: impl FnMut(
+            NodeId,
+            style::properties::PropertyDeclarationId<'_>,
+        ) -> bool,
+        mut is_keyframes_compositor_only: impl FnMut(NodeId, &style::Atom) -> bool,
+    ) -> AnimationSchedule {
+        let owners = self.motion.owners.borrow();
+        let sets = self.motion.sets.sets.read();
+        let mut min_wakeup: Option<std::time::Duration> = None;
+        let mut fold_wakeup = |seconds: f64| {
+            let rem = seconds.max(0.0);
+            if let Ok(d) = std::time::Duration::try_from_secs_f64(rem) {
+                min_wakeup = Some(min_wakeup.map_or(d, |cur| cur.min(d)));
+            }
+        };
+        for (key, set) in sets.iter() {
+            if !set.needs_animation_ticks() {
+                continue;
+            }
+            let Some(&id) = owners.get(&key.node.0) else {
+                return AnimationSchedule {
+                    immediate: true,
+                    next_wakeup: None,
+                };
+            };
+            for t in &set.transitions {
+                if !matches!(t.state, AnimationState::Pending | AnimationState::Running) {
+                    continue;
+                }
+                if !matches!(t.state, AnimationState::Running)
+                    || t.is_new
+                    || t.has_ended(now)
+                    || !is_transition_compositor_only(id, t.property_animation.property_id())
+                {
+                    return AnimationSchedule {
+                        immediate: true,
+                        next_wakeup: None,
+                    };
+                }
+                fold_wakeup(t.start_time + t.property_animation.duration - now);
+            }
+            for anim in &set.animations {
+                if !matches!(anim.state, AnimationState::Pending | AnimationState::Running) {
+                    continue;
+                }
+                if !matches!(anim.state, AnimationState::Running)
+                    || anim.is_new
+                    || !is_keyframes_compositor_only(id, &anim.name)
+                {
+                    return AnimationSchedule {
+                        immediate: true,
+                        next_wakeup: None,
+                    };
+                }
+                match anim.iteration_state {
+                    KeyframesIterationState::Infinite(_) => {}
+                    KeyframesIterationState::Finite(current, count) => {
+                        let origin = anim.started_at - current * anim.duration;
+                        let next_boundary = (origin + (current + 1.0) * anim.duration)
+                            .min(origin + count * anim.duration);
+                        if anim.has_ended(now) || now >= next_boundary {
+                            return AnimationSchedule {
+                                immediate: true,
+                                next_wakeup: None,
+                            };
+                        }
+                        fold_wakeup(next_boundary - now);
+                    }
+                }
+            }
+        }
+        AnimationSchedule {
+            immediate: false,
+            next_wakeup: min_wakeup,
+        }
+    }
+
+    /// Returns `true` when any active transition or animation still requires
+    /// document-thread ticks (i.e. is not an already-running infinite CSS
+    /// `@keyframes` animation fully handled by the compositor).
+    #[allow(dead_code)]
+    pub fn has_document_animations(
+        &self,
+        is_compositor_only: impl FnMut(NodeId, &style::Atom) -> bool,
+    ) -> bool {
+        self.document_animation_schedule(self.motion.now, |_, _| false, is_compositor_only)
+            .immediate
     }
 
     pub fn take_animation_events(&mut self) -> Vec<AnimationEvent> {

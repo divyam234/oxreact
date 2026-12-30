@@ -2474,9 +2474,11 @@ fn run_render(
                 #[cfg(debug_assertions)]
                 puffin::profile_scope!("prepare and encode scene");
                 match gpu.as_mut().unwrap().render(frame) {
-                    Ok(()) => {
-                        on_screen = false;
-                        encoded = true;
+                    Ok(changed) => {
+                        if changed {
+                            on_screen = false;
+                            encoded = true;
+                        }
                         rendered_video_epoch = current_video_epoch;
                     }
                     Err(error) if !presented => {

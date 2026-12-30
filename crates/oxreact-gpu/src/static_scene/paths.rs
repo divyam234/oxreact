@@ -3,9 +3,13 @@
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use guillotiere::{SimpleAtlasAllocator, size2};
-use oxreact_paint::{ClipShape, FillRule, Frame, GradientGeometry, Matrix, PathBrush, Primitive};
+use oxreact_paint::{
+    ClipNode, ClipShape, DisplayItem, FillRule, Frame, GradientGeometry, Matrix, PathBrush,
+    Primitive,
+};
 use oxreact_types::Rect;
 use vello::{
     kurbo::{Affine, BezPath, PathEl, Shape, Vec2},
@@ -24,10 +28,28 @@ struct CachedPaths {
     items: Vec<Option<Sprite>>,
 }
 
+#[derive(Clone, Debug)]
+struct FastFramePaths {
+    display_list: Arc<Vec<DisplayItem>>,
+    clips: Arc<[ClipNode]>,
+    scale_bits: u64,
+    effect_invisible: Vec<bool>,
+    space_grids: Vec<(u32, [u32; 7])>,
+    paths: Arc<Paths>,
+}
+
+fn matrix_grid_bits(w: Matrix) -> [u32; 7] {
+    [
+        w[0][0], w[0][1], w[0][3], w[1][0], w[1][1], w[1][3], w[3][3],
+    ]
+    .map(f32::to_bits)
+}
+
 #[derive(Debug, Default)]
 pub(super) struct PathCache {
     entries: VecDeque<CachedPaths>,
     total_bytes: u64,
+    last_frame: Option<FastFramePaths>,
 }
 
 impl PathCache {
@@ -37,6 +59,7 @@ impl PathCache {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
+        self.last_frame = None;
     }
 
     fn get(&mut self, hash: u64) -> Option<&CachedPaths> {
@@ -379,12 +402,7 @@ impl Paths {
         viewport: [u32; 2],
         matrices: &[Matrix],
         cache: &mut PathCache,
-    ) -> Result<Self, Error> {
-        let mut paths = Self {
-            view: placeholder.clone(),
-            clips: vec![None; frame.property_trees.clips.len()],
-            items: vec![None; frame.display_list.len()],
-        };
+    ) -> Result<Arc<Self>, Error> {
         let effects = &frame.property_trees.effects;
         let effect_invisible: Vec<bool> = (0..effects.len())
             .map(|i| {
@@ -402,6 +420,23 @@ impl Paths {
                 false
             })
             .collect();
+        if let Some(fast) = &cache.last_frame
+            && Arc::ptr_eq(&fast.display_list, &frame.display_list)
+            && Arc::ptr_eq(&fast.clips, &frame.property_trees.clips)
+            && fast.scale_bits == scale.to_bits()
+            && fast.effect_invisible == effect_invisible
+            && fast
+                .space_grids
+                .iter()
+                .all(|&(sp, bits)| matrices.get(sp as usize).is_some_and(|&m| matrix_grid_bits(m) == bits))
+        {
+            return Ok(Arc::clone(&fast.paths));
+        }
+        let mut paths = Self {
+            view: placeholder.clone(),
+            clips: vec![None; frame.property_trees.clips.len()],
+            items: vec![None; frame.display_list.len()],
+        };
         let effect_has_filter: Vec<bool> = (0..effects.len())
             .map(|i| {
                 let mut cur = i;
@@ -420,60 +455,54 @@ impl Paths {
             .collect();
         let css_w = viewport[0] as f32 / scale as f32;
         let css_h = viewport[1] as f32 / scale as f32;
-        let clips = frame
-            .property_trees
-            .clips
-            .iter()
-            .enumerate()
-            .filter_map(|(index, clip)| {
-                if let Some(ClipShape::Path(path, rule)) = &clip.shape {
-                    Some((index, Source::Clip(path, *rule), clip.space.0))
-                } else {
-                    None
-                }
-            });
-        let items = frame
-            .display_list
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                let Primitive::Path(path) = &item.primitive else {
-                    return None;
-                };
-                let eff = item.properties.effect.0 as usize;
-                if effect_invisible[eff] {
-                    return None;
-                }
-                let space = item.properties.transform.0;
-                if !effect_has_filter[eff] {
-                    let sb = Source::Item(path).bounds();
-                    if sb.is_finite() && sb.width() > 0.0 && sb.height() > 0.0 {
-                        let is_small_icon =
-                            sb.width() * scale <= 128.0 && sb.height() * scale <= 128.0;
-                        if !is_small_icon {
-                            let local_rect = Rect::new(
-                                sb.x0 as f32,
-                                sb.y0 as f32,
-                                sb.width() as f32,
-                                sb.height() as f32,
-                            );
-                            if let Some(p) =
-                                oxreact_paint::project_bounds(local_rect, matrices[space as usize])
-                                && (p.max_x() < -2.0
-                                    || p.max_y() < -2.0
-                                    || p.origin.x > css_w + 2.0
-                                    || p.origin.y > css_h + 2.0)
-                            {
-                                return None;
-                            }
+        let mut used_spaces = Vec::new();
+        let mut has_viewport_culled_path = false;
+        let mut raw_jobs: Vec<(usize, Source<'_>, u32)> = Vec::new();
+        for (index, clip) in frame.property_trees.clips.iter().enumerate() {
+            if let Some(ClipShape::Path(path, rule)) = &clip.shape {
+                used_spaces.push(clip.space.0);
+                raw_jobs.push((index, Source::Clip(path, *rule), clip.space.0));
+            }
+        }
+        for (index, item) in frame.display_list.iter().enumerate() {
+            let Primitive::Path(path) = &item.primitive else {
+                continue;
+            };
+            let eff = item.properties.effect.0 as usize;
+            if effect_invisible[eff] {
+                continue;
+            }
+            let space = item.properties.transform.0;
+            used_spaces.push(space);
+            if !effect_has_filter[eff] {
+                let sb = Source::Item(path).bounds();
+                if sb.is_finite() && sb.width() > 0.0 && sb.height() > 0.0 {
+                    let is_small_icon = sb.width() * scale <= 128.0 && sb.height() * scale <= 128.0;
+                    if !is_small_icon {
+                        has_viewport_culled_path = true;
+                        let local_rect = Rect::new(
+                            sb.x0 as f32,
+                            sb.y0 as f32,
+                            sb.width() as f32,
+                            sb.height() as f32,
+                        );
+                        if let Some(p) =
+                            oxreact_paint::project_bounds(local_rect, matrices[space as usize])
+                            && (p.max_x() < -2.0
+                                || p.max_y() < -2.0
+                                || p.origin.x > css_w + 2.0
+                                || p.origin.y > css_h + 2.0)
+                        {
+                            continue;
                         }
                     }
                 }
-                Some((index, Source::Item(path), space))
-            });
+            }
+            raw_jobs.push((index, Source::Item(path), space));
+        }
         let limit = device.limits().max_texture_dimension_2d;
-        let mut jobs: Vec<_> = clips
-            .chain(items)
+        let mut jobs: Vec<_> = raw_jobs
+            .into_iter()
             .filter_map(|(index, source, space)| {
                 let bounds = source.bounds();
                 if bounds.width() <= 0.0 || bounds.height() <= 0.0 || !bounds.is_finite() {
@@ -514,7 +543,28 @@ impl Paths {
                 })
             })
             .collect();
+        let mut store_fast = |cache: &mut PathCache, paths: &Arc<Paths>| {
+            if has_viewport_culled_path {
+                return;
+            }
+            used_spaces.sort_unstable();
+            used_spaces.dedup();
+            let space_grids = used_spaces
+                .iter()
+                .filter_map(|&sp| matrices.get(sp as usize).map(|&m| (sp, matrix_grid_bits(m))))
+                .collect();
+            cache.last_frame = Some(FastFramePaths {
+                display_list: Arc::clone(&frame.display_list),
+                clips: Arc::clone(&frame.property_trees.clips),
+                scale_bits: scale.to_bits(),
+                effect_invisible: effect_invisible.clone(),
+                space_grids,
+                paths: Arc::clone(paths),
+            });
+        };
         if jobs.is_empty() {
+            let paths = Arc::new(paths);
+            store_fast(cache, &paths);
             return Ok(paths);
         }
         jobs.sort_by_key(|job| std::cmp::Reverse(job.size[0].max(job.size[1])));
@@ -567,11 +617,13 @@ impl Paths {
             if super::gpu_trace_enabled() {
                 eprintln!("oxreact-gpu-trace paths.cache_hit hash=0x{hash:x}");
             }
-            return Ok(Self {
+            let hit = Arc::new(Self {
                 view: cached.view.clone(),
                 clips: cached.clips.clone(),
                 items: cached.items.clone(),
             });
+            store_fast(cache, &hit);
+            return Ok(hit);
         }
         let atlas = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("oxreact Vello path atlas"),
@@ -642,6 +694,8 @@ impl Paths {
             clips: paths.clips.clone(),
             items: paths.items.clone(),
         });
+        let paths = Arc::new(paths);
+        store_fast(cache, &paths);
         Ok(paths)
     }
 }
@@ -666,4 +720,31 @@ fn path_pixel_grid(world: Matrix, scale: f64) -> Option<Affine> {
         f64::from(world[1][1]) * scale,
     );
     grid.is_finite().then_some(grid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matrix_grid_bits_ignores_translation_and_detects_scale_or_rotation() {
+        let base: Matrix = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut translated = base;
+        translated[3][0] = 42.5;
+        translated[3][1] = -318.25;
+        assert_eq!(matrix_grid_bits(base), matrix_grid_bits(translated));
+
+        let mut scaled = base;
+        scaled[0][0] = 1.25;
+        assert_ne!(matrix_grid_bits(base), matrix_grid_bits(scaled));
+
+        let mut rotated = base;
+        rotated[0][1] = 0.5;
+        assert_ne!(matrix_grid_bits(base), matrix_grid_bits(rotated));
+    }
 }

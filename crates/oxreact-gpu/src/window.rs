@@ -630,7 +630,7 @@ impl SharedWindowRenderer {
         work(self.window.renderer_mut())
     }
 
-    pub fn render(&mut self, frame: &CommittedFrame) -> Result<(), Error> {
+    pub fn render(&mut self, frame: &CommittedFrame) -> Result<bool, Error> {
         let _submitting = self.submissions.read().unwrap();
         self.window.render(frame)
     }
@@ -697,10 +697,12 @@ impl StaticWindowRenderer {
         &mut self.renderer
     }
 
-    pub fn render(&mut self, frame: &CommittedFrame) -> Result<(), Error> {
-        let scene = self.renderer.render_cached(frame)?;
-        self.scene = Some(self.presenter.view(&scene));
-        Ok(())
+    pub fn render(&mut self, frame: &CommittedFrame) -> Result<bool, Error> {
+        let (scene, changed) = self.renderer.render_cached_changed(frame)?;
+        if changed || self.scene.is_none() {
+            self.scene = Some(self.presenter.view(&scene));
+        }
+        Ok(changed)
     }
 
     pub fn present(

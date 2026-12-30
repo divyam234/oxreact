@@ -159,14 +159,38 @@ impl ScrollOffsets {
         true
     }
 
+    pub fn is_animating(&self) -> bool {
+        !self.0.lock().unwrap().animations.is_empty()
+    }
+
     pub(crate) fn latch(&self, scrolls: &mut [ScrollNode]) -> bool {
         self.latch_at(scrolls, Instant::now()).changed
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn latch_at(&self, scrolls: &mut [ScrollNode], now: Instant) -> ScrollLatch {
+        self.latch_at_scale(scrolls, now, 1.0)
+    }
+
+    pub(crate) fn latch_at_scale(
+        &self,
+        scrolls: &mut [ScrollNode],
+        now: Instant,
+        scale: f64,
+    ) -> ScrollLatch {
         let mut state = self.0.lock().unwrap();
         let mut changed = false;
         let mut animating = false;
+        let inv_scale = if scale.is_finite() && scale > 0.0 {
+            1.0 / scale
+        } else {
+            1.0
+        };
+        let eff_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         for scroll in scrolls.iter_mut().skip(1) {
             let document = Offset::from(&*scroll);
             if let Some(mut anim) = state.animations.get(&scroll.owner).copied() {
@@ -187,11 +211,25 @@ impl ScrollOffsets {
                         if diff.abs() <= SMOOTH_EPSILON_PX {
                             return dst;
                         }
-                        let next = cur + diff * alpha;
-                        if (dst - next).abs() <= SMOOTH_EPSILON_PX {
+                        let raw = cur + diff * alpha;
+                        if (dst - raw).abs() <= SMOOTH_EPSILON_PX {
+                            return dst;
+                        }
+                        let mut snapped = ((f64::from(raw) * eff_scale).round() * inv_scale) as f32;
+                        if snapped == cur {
+                            let step = inv_scale as f32;
+                            snapped = if diff > 0.0 {
+                                (cur + step).min(dst)
+                            } else {
+                                (cur - step).max(dst)
+                            };
+                        } else if (diff > 0.0 && snapped > dst) || (diff < 0.0 && snapped < dst) {
+                            snapped = dst;
+                        }
+                        if (dst - snapped).abs() <= SMOOTH_EPSILON_PX {
                             dst
                         } else {
-                            next
+                            snapped
                         }
                     };
                     let next = clamped(

@@ -193,7 +193,7 @@ fn sample_image(idx: u32, point: vec2f, pixel: f32) -> vec4f {
     let flags_w = items[idx].flags.w;
     let straight = (flags_w & 2u) != 0u;
     let opaque = (flags_w & 4u) != 0u;
-    if (flags_w & 1u) == 0u {
+    if (flags_w & 1u) == 0u || (flags_w & 8u) != 0u {
         let sample = textureLoad(image, vec2i(floor(texel)), 0);
         let mapped = select(sample, premul(sample), straight);
         return select(mapped, vec4f(sample.rgb, 1.0), opaque) * coverage;

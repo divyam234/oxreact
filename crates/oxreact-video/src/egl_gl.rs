@@ -38,6 +38,11 @@ const EGL_BLUE_SIZE: c_int = 0x3022;
 const EGL_ALPHA_SIZE: c_int = 0x3021;
 const EGL_CONTEXT_CLIENT_VERSION: c_int = 0x3098;
 const EGL_OPENGL_ES_API: c_uint = 0x30A0;
+const EGL_OPENGL_API: c_uint = 0x30A2;
+const EGL_OPENGL_BIT: c_int = 0x0008;
+const EGL_CONTEXT_MINOR_VERSION_KHR: c_int = 0x30FB;
+const EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR: c_int = 0x30FD;
+const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR: c_int = 0x0000_0001;
 const EGL_PLATFORM_GBM_KHR: c_uint = 0x31D7;
 const EGL_PLATFORM_SURFACELESS_MESA: c_uint = 0x31DD;
 const EGL_EXTENSIONS: c_int = 0x3055;
@@ -50,6 +55,7 @@ const DRM_FORMAT_XBGR8888: c_int = 0x3432_4258;
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
 const GL_RGBA: c_uint = 0x1908;
 const GL_RGBA8: c_int = 0x8058;
+pub const GL_RGBA8_INTERNAL_FORMAT: c_int = GL_RGBA8;
 const GL_UNSIGNED_BYTE: c_uint = 0x1401;
 const GL_FRAMEBUFFER: c_uint = 0x8D40;
 const GL_COLOR_ATTACHMENT0: c_uint = 0x8CE0;
@@ -80,7 +86,7 @@ type EglExportDmabufFn =
 pub struct EglGlContext {
     _gbm_lib: Option<Library>,
     _egl_lib: Library,
-    _gl_lib: Library,
+    _gl_lib: Option<Library>,
     drm_fd: c_int,
     gbm_dev: *mut gbm_device,
     gbm_device_destroy: Option<unsafe extern "C" fn(*mut gbm_device)>,
@@ -135,9 +141,6 @@ impl EglGlContext {
     pub fn try_new() -> Result<Self, String> {
         let egl_lib = unsafe { Library::new("libEGL.so.1").or_else(|_| Library::new("libEGL.so")) }
             .map_err(|e| format!("libEGL: {e}"))?;
-        let gl_lib =
-            unsafe { Library::new("libGLESv2.so.2").or_else(|_| Library::new("libGLESv2.so")) }
-                .map_err(|e| format!("libGLESv2: {e}"))?;
 
         macro_rules! load {
             ($lib:expr, $sym:literal) => {
@@ -269,45 +272,275 @@ impl EglGlContext {
             return Err("EGL lacks EGL_KHR_surfaceless_context".into());
         }
 
-        unsafe { egl_bind_api(EGL_OPENGL_ES_API) };
+        type GlGenTexturesFn = unsafe extern "C" fn(c_int, *mut c_uint);
+        type GlDeleteTexturesFn = unsafe extern "C" fn(c_int, *const c_uint);
+        type GlBindTextureFn = unsafe extern "C" fn(c_uint, c_uint);
+        type GlTexImage2dFn = unsafe extern "C" fn(
+            c_uint,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            *const c_void,
+        );
+        type GlTexParameteriFn = unsafe extern "C" fn(c_uint, c_uint, c_int);
+        type GlGenFramebuffersFn = unsafe extern "C" fn(c_int, *mut c_uint);
+        type GlDeleteFramebuffersFn = unsafe extern "C" fn(c_int, *const c_uint);
+        type GlBindFramebufferFn = unsafe extern "C" fn(c_uint, c_uint);
+        type GlFramebufferTexture2dFn = unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint, c_int);
+        type GlCheckFramebufferStatusFn = unsafe extern "C" fn(c_uint) -> c_uint;
+        type GlGenBuffersFn = unsafe extern "C" fn(c_int, *mut c_uint);
+        type GlDeleteBuffersFn = unsafe extern "C" fn(c_int, *const c_uint);
+        type GlBindBufferFn = unsafe extern "C" fn(c_uint, c_uint);
+        type GlBufferDataFn = unsafe extern "C" fn(c_uint, isize, *const c_void, c_uint);
+        type GlPixelStoreiFn = unsafe extern "C" fn(c_uint, c_int);
+        type GlReadPixelsFn =
+            unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_uint, c_uint, *mut c_void);
+        type GlMapBufferRangeFn =
+            unsafe extern "C" fn(c_uint, isize, isize, c_uint) -> *mut c_void;
+        type GlUnmapBufferFn = unsafe extern "C" fn(c_uint) -> u8;
+        type GlFinishFn = unsafe extern "C" fn();
 
-        let cfg_attrs = [
-            EGL_SURFACE_TYPE,
-            0,
-            EGL_RENDERABLE_TYPE,
-            EGL_OPENGL_ES3_BIT,
-            EGL_RED_SIZE,
-            8,
-            EGL_GREEN_SIZE,
-            8,
-            EGL_BLUE_SIZE,
-            8,
-            EGL_ALPHA_SIZE,
-            8,
-            EGL_NONE,
-        ];
-        let mut config: EGLConfig = ptr::null_mut();
-        let mut num_cfg = 0;
-        if unsafe { egl_choose_config(display, cfg_attrs.as_ptr(), &mut config, 1, &mut num_cfg) }
-            == 0
-            || num_cfg == 0
-        {
-            cleanup_display(drm_fd, gbm_dev, gbm_device_destroy, display);
-            return Err("no OpenGL ES 3.0 surfaceless EGL config".into());
+        struct GlProcs {
+            gen_textures: GlGenTexturesFn,
+            delete_textures: GlDeleteTexturesFn,
+            bind_texture: GlBindTextureFn,
+            tex_image_2d: GlTexImage2dFn,
+            tex_parameter_i: GlTexParameteriFn,
+            gen_framebuffers: GlGenFramebuffersFn,
+            delete_framebuffers: GlDeleteFramebuffersFn,
+            bind_framebuffer: GlBindFramebufferFn,
+            framebuffer_texture_2d: GlFramebufferTexture2dFn,
+            check_framebuffer_status: GlCheckFramebufferStatusFn,
+            gen_buffers: GlGenBuffersFn,
+            delete_buffers: GlDeleteBuffersFn,
+            bind_buffer: GlBindBufferFn,
+            buffer_data: GlBufferDataFn,
+            pixel_store_i: GlPixelStoreiFn,
+            read_pixels: GlReadPixelsFn,
+            map_buffer_range: GlMapBufferRangeFn,
+            unmap_buffer: GlUnmapBufferFn,
+            finish: GlFinishFn,
         }
 
-        let ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
-        let context =
-            unsafe { egl_create_context(display, config, EGL_NO_CONTEXT, ctx_attrs.as_ptr()) };
-        if context == EGL_NO_CONTEXT {
-            cleanup_display(drm_fd, gbm_dev, gbm_device_destroy, display);
-            return Err("eglCreateContext(GLES 3.0) failed".into());
+        let load_gl_proc = |name: &[u8]| -> Option<*mut c_void> {
+            let p = unsafe { egl_get_proc_address(name.as_ptr().cast()) };
+            (!p.is_null()).then_some(p)
+        };
+
+        // Prefer Desktop OpenGL 4.3 Core Profile so libmpv enables compute shaders
+        // (HDR peak computation, full libplacebo/tone-mapping path). Fall back to
+        // OpenGL ES 3.0 if the driver lacks Desktop GL or any required proc.
+        let mut gl_lib: Option<Library> = None;
+        let mut context: EGLContext = EGL_NO_CONTEXT;
+        let mut procs: Option<GlProcs> = None;
+
+        if unsafe { egl_bind_api(EGL_OPENGL_API) } != 0 {
+            let cfg_attrs = [
+                EGL_SURFACE_TYPE,
+                0,
+                EGL_RENDERABLE_TYPE,
+                EGL_OPENGL_BIT,
+                EGL_RED_SIZE,
+                8,
+                EGL_GREEN_SIZE,
+                8,
+                EGL_BLUE_SIZE,
+                8,
+                EGL_ALPHA_SIZE,
+                8,
+                EGL_NONE,
+            ];
+            let mut config: EGLConfig = ptr::null_mut();
+            let mut num_cfg = 0;
+            if unsafe { egl_choose_config(display, cfg_attrs.as_ptr(), &mut config, 1, &mut num_cfg) }
+                != 0
+                && num_cfg > 0
+            {
+                let ctx_attrs = [
+                    EGL_CONTEXT_CLIENT_VERSION,
+                    4,
+                    EGL_CONTEXT_MINOR_VERSION_KHR,
+                    3,
+                    EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR,
+                    EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR,
+                    EGL_NONE,
+                ];
+                let gl_ctx = unsafe {
+                    egl_create_context(display, config, EGL_NO_CONTEXT, ctx_attrs.as_ptr())
+                };
+                if gl_ctx != EGL_NO_CONTEXT {
+                    if unsafe { egl_make_current(display, EGL_NO_SURFACE, EGL_NO_SURFACE, gl_ctx) }
+                        != 0
+                    {
+                        let loaded = (|| -> Option<GlProcs> {
+                            Some(GlProcs {
+                                gen_textures: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glGenTextures\0")?)
+                                },
+                                delete_textures: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glDeleteTextures\0")?)
+                                },
+                                bind_texture: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glBindTexture\0")?)
+                                },
+                                tex_image_2d: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glTexImage2D\0")?)
+                                },
+                                tex_parameter_i: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glTexParameteri\0")?)
+                                },
+                                gen_framebuffers: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glGenFramebuffers\0")?)
+                                },
+                                delete_framebuffers: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glDeleteFramebuffers\0")?)
+                                },
+                                bind_framebuffer: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glBindFramebuffer\0")?)
+                                },
+                                framebuffer_texture_2d: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glFramebufferTexture2D\0")?)
+                                },
+                                check_framebuffer_status: unsafe {
+                                    std::mem::transmute(load_gl_proc(
+                                        b"glCheckFramebufferStatus\0",
+                                    )?)
+                                },
+                                gen_buffers: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glGenBuffers\0")?)
+                                },
+                                delete_buffers: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glDeleteBuffers\0")?)
+                                },
+                                bind_buffer: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glBindBuffer\0")?)
+                                },
+                                buffer_data: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glBufferData\0")?)
+                                },
+                                pixel_store_i: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glPixelStorei\0")?)
+                                },
+                                read_pixels: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glReadPixels\0")?)
+                                },
+                                map_buffer_range: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glMapBufferRange\0")?)
+                                },
+                                unmap_buffer: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glUnmapBuffer\0")?)
+                                },
+                                finish: unsafe {
+                                    std::mem::transmute(load_gl_proc(b"glFinish\0")?)
+                                },
+                            })
+                        })();
+                        if let Some(p) = loaded {
+                            context = gl_ctx;
+                            procs = Some(p);
+                        } else {
+                            unsafe {
+                                egl_make_current(
+                                    display,
+                                    EGL_NO_SURFACE,
+                                    EGL_NO_SURFACE,
+                                    EGL_NO_CONTEXT,
+                                );
+                                egl_destroy_context(display, gl_ctx);
+                            }
+                        }
+                    } else {
+                        unsafe { egl_destroy_context(display, gl_ctx) };
+                    }
+                }
+            }
         }
-        if unsafe { egl_make_current(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context) } == 0 {
-            unsafe { egl_destroy_context(display, context) };
-            cleanup_display(drm_fd, gbm_dev, gbm_device_destroy, display);
-            return Err("eglMakeCurrent(surfaceless) failed".into());
-        }
+
+        let procs = match procs {
+            Some(p) => p,
+            None => {
+                let gles = unsafe {
+                    Library::new("libGLESv2.so.2").or_else(|_| Library::new("libGLESv2.so"))
+                }
+                .map_err(|e| {
+                    cleanup_display(drm_fd, gbm_dev, gbm_device_destroy, display);
+                    format!("libGLESv2: {e}")
+                })?;
+                if unsafe { egl_bind_api(EGL_OPENGL_ES_API) } == 0 {
+                    cleanup_display(drm_fd, gbm_dev, gbm_device_destroy, display);
+                    return Err("eglBindAPI(GLES) failed".into());
+                }
+                let cfg_attrs = [
+                    EGL_SURFACE_TYPE,
+                    0,
+                    EGL_RENDERABLE_TYPE,
+                    EGL_OPENGL_ES3_BIT,
+                    EGL_RED_SIZE,
+                    8,
+                    EGL_GREEN_SIZE,
+                    8,
+                    EGL_BLUE_SIZE,
+                    8,
+                    EGL_ALPHA_SIZE,
+                    8,
+                    EGL_NONE,
+                ];
+                let mut config: EGLConfig = ptr::null_mut();
+                let mut num_cfg = 0;
+                if unsafe {
+                    egl_choose_config(display, cfg_attrs.as_ptr(), &mut config, 1, &mut num_cfg)
+                } == 0
+                    || num_cfg == 0
+                {
+                    cleanup_display(drm_fd, gbm_dev, gbm_device_destroy, display);
+                    return Err("no OpenGL ES 3.0 surfaceless EGL config".into());
+                }
+
+                let ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+                let gles_ctx = unsafe {
+                    egl_create_context(display, config, EGL_NO_CONTEXT, ctx_attrs.as_ptr())
+                };
+                if gles_ctx == EGL_NO_CONTEXT {
+                    cleanup_display(drm_fd, gbm_dev, gbm_device_destroy, display);
+                    return Err("eglCreateContext(GLES 3.0) failed".into());
+                }
+                if unsafe { egl_make_current(display, EGL_NO_SURFACE, EGL_NO_SURFACE, gles_ctx) }
+                    == 0
+                {
+                    unsafe { egl_destroy_context(display, gles_ctx) };
+                    cleanup_display(drm_fd, gbm_dev, gbm_device_destroy, display);
+                    return Err("eglMakeCurrent(surfaceless) failed".into());
+                }
+                let p = GlProcs {
+                    gen_textures: load!(gles, b"glGenTextures\0"),
+                    delete_textures: load!(gles, b"glDeleteTextures\0"),
+                    bind_texture: load!(gles, b"glBindTexture\0"),
+                    tex_image_2d: load!(gles, b"glTexImage2D\0"),
+                    tex_parameter_i: load!(gles, b"glTexParameteri\0"),
+                    gen_framebuffers: load!(gles, b"glGenFramebuffers\0"),
+                    delete_framebuffers: load!(gles, b"glDeleteFramebuffers\0"),
+                    bind_framebuffer: load!(gles, b"glBindFramebuffer\0"),
+                    framebuffer_texture_2d: load!(gles, b"glFramebufferTexture2D\0"),
+                    check_framebuffer_status: load!(gles, b"glCheckFramebufferStatus\0"),
+                    gen_buffers: load!(gles, b"glGenBuffers\0"),
+                    delete_buffers: load!(gles, b"glDeleteBuffers\0"),
+                    bind_buffer: load!(gles, b"glBindBuffer\0"),
+                    buffer_data: load!(gles, b"glBufferData\0"),
+                    pixel_store_i: load!(gles, b"glPixelStorei\0"),
+                    read_pixels: load!(gles, b"glReadPixels\0"),
+                    map_buffer_range: load!(gles, b"glMapBufferRange\0"),
+                    unmap_buffer: load!(gles, b"glUnmapBuffer\0"),
+                    finish: load!(gles, b"glFinish\0"),
+                };
+                context = gles_ctx;
+                gl_lib = Some(gles);
+                p
+            }
+        };
 
         let opt_proc = |name: &[u8]| -> *mut c_void {
             unsafe { egl_get_proc_address(name.as_ptr().cast()) }
@@ -337,26 +570,6 @@ impl EglGlContext {
             && egl_export_dmabuf_query.is_some()
             && egl_export_dmabuf.is_some();
 
-        let gl_gen_textures = load!(gl_lib, b"glGenTextures\0");
-        let gl_delete_textures = load!(gl_lib, b"glDeleteTextures\0");
-        let gl_bind_texture = load!(gl_lib, b"glBindTexture\0");
-        let gl_tex_image_2d = load!(gl_lib, b"glTexImage2D\0");
-        let gl_tex_parameter_i = load!(gl_lib, b"glTexParameteri\0");
-        let gl_gen_framebuffers = load!(gl_lib, b"glGenFramebuffers\0");
-        let gl_delete_framebuffers = load!(gl_lib, b"glDeleteFramebuffers\0");
-        let gl_bind_framebuffer = load!(gl_lib, b"glBindFramebuffer\0");
-        let gl_framebuffer_texture_2d = load!(gl_lib, b"glFramebufferTexture2D\0");
-        let gl_check_framebuffer_status = load!(gl_lib, b"glCheckFramebufferStatus\0");
-        let gl_gen_buffers = load!(gl_lib, b"glGenBuffers\0");
-        let gl_delete_buffers = load!(gl_lib, b"glDeleteBuffers\0");
-        let gl_bind_buffer = load!(gl_lib, b"glBindBuffer\0");
-        let gl_buffer_data = load!(gl_lib, b"glBufferData\0");
-        let gl_pixel_store_i = load!(gl_lib, b"glPixelStorei\0");
-        let gl_read_pixels = load!(gl_lib, b"glReadPixels\0");
-        let gl_map_buffer_range = load!(gl_lib, b"glMapBufferRange\0");
-        let gl_unmap_buffer = load!(gl_lib, b"glUnmapBuffer\0");
-        let gl_finish = load!(gl_lib, b"glFinish\0");
-
         Ok(Self {
             _gbm_lib: gbm_lib,
             _egl_lib: egl_lib,
@@ -385,25 +598,25 @@ impl EglGlContext {
             egl_destroy_image_khr,
             egl_export_dmabuf_query,
             egl_export_dmabuf,
-            gl_gen_textures,
-            gl_delete_textures,
-            gl_bind_texture,
-            gl_tex_image_2d,
-            gl_tex_parameter_i,
-            gl_gen_framebuffers,
-            gl_delete_framebuffers,
-            gl_bind_framebuffer,
-            gl_framebuffer_texture_2d,
-            gl_check_framebuffer_status,
-            gl_gen_buffers,
-            gl_delete_buffers,
-            gl_bind_buffer,
-            gl_buffer_data,
-            gl_pixel_store_i,
-            gl_read_pixels,
-            gl_map_buffer_range,
-            gl_unmap_buffer,
-            gl_finish,
+            gl_gen_textures: procs.gen_textures,
+            gl_delete_textures: procs.delete_textures,
+            gl_bind_texture: procs.bind_texture,
+            gl_tex_image_2d: procs.tex_image_2d,
+            gl_tex_parameter_i: procs.tex_parameter_i,
+            gl_gen_framebuffers: procs.gen_framebuffers,
+            gl_delete_framebuffers: procs.delete_framebuffers,
+            gl_bind_framebuffer: procs.bind_framebuffer,
+            gl_framebuffer_texture_2d: procs.framebuffer_texture_2d,
+            gl_check_framebuffer_status: procs.check_framebuffer_status,
+            gl_gen_buffers: procs.gen_buffers,
+            gl_delete_buffers: procs.delete_buffers,
+            gl_bind_buffer: procs.bind_buffer,
+            gl_buffer_data: procs.buffer_data,
+            gl_pixel_store_i: procs.pixel_store_i,
+            gl_read_pixels: procs.read_pixels,
+            gl_map_buffer_range: procs.map_buffer_range,
+            gl_unmap_buffer: procs.unmap_buffer,
+            gl_finish: procs.finish,
         })
     }
 

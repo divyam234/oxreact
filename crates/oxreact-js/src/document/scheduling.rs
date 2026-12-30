@@ -252,9 +252,15 @@ impl Realm {
             .then(|| self.tasks.idle_wakeup(scope))
             .flatten()
             .and_then(until);
+        let anim = super::with_bridge(scope, |bridge| {
+            bridge
+                .engine
+                .next_document_animation_wakeup((self.clock)())
+        });
         timer
             .into_iter()
             .chain(idle)
+            .chain(anim)
             .chain(network::wakeup(scope))
             .chain(native::wakeup(scope))
             .chain(worker::wakeup(scope))
